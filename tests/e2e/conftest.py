@@ -4,15 +4,23 @@ import contextlib
 import os
 import subprocess
 import time
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from tests.e2e.core import failure_report, failure_snapshot, telemetry
-from tests.e2e.core.caas_versions import ensure_caas_disk_image_version
-from tests.e2e.core.grpc_client import PRIVATE_API, GRPCClient
-from tests.e2e.core.helpers import unique_name, wait_for_grpc_subnet_ready, wait_for_tenant_condition
+from tests.e2e.core import failure_report, failure_snapshot, quarantine, telemetry
+from tests.e2e.core.caas_versions import ensure_caas_cluster_version
+from tests.e2e.core.grpc_client import PRIVATE_API, QUOTA_DEFAULT_VALUE, GRPCClient, _retry_transport
+from tests.e2e.core.helpers import (
+    assert_no_default_external_access,
+    read_installed_networking_mode,
+    unique_name,
+    wait_for_grpc_subnet_ready,
+    wait_for_tenant_condition,
+    wait_for_tenant_default_networking_ready,
+)
 from tests.e2e.core.k8s_client import K8sClient
 from tests.e2e.core.keycloak import get_jwt
 from tests.e2e.core.keycloak_admin import (
@@ -27,6 +35,8 @@ from tests.e2e.core.metering import MeteringCollector
 from tests.e2e.core.osac_cli import OsacCLI
 from tests.e2e.core.runner import env, poll_until, run, run_unchecked
 from tests.e2e.core.wait_kinds import WaitResourceKind
+from tests.e2e.networking.setup import ensure_external_ip_pool, ensure_shared_bmi_instance_type
+from tests.e2e.storage.setup import ensure_storage_backend_and_tiers
 
 
 @pytest.fixture(scope="session")
@@ -42,15 +52,15 @@ def default_storage_tier() -> str:
 def _requires_serial_xdist(args: list[str]) -> bool:
     """True when CLI targets a suite that must run sequentially.
 
-    CaaS, BMaaS serial/full, and enablement suites require ``-n 0``.
+    CaaS, BMaaS regression/full, and enablement suites require ``-n 0``.
     Broader invocations like ``pytest tests/`` are not detected.
     """
     normalized = [str(a).replace("\\", "/").rstrip("/") for a in args]
     if not normalized:
         return False
     return any(
-        a.endswith("e2e/bmaas/serial")
-        or "/e2e/bmaas/serial/" in (a + "/")
+        a.endswith("e2e/bmaas/regression")
+        or "/e2e/bmaas/regression/" in (a + "/")
         or a.endswith("tests/e2e/bmaas")
         or a.endswith("/e2e/bmaas")
         or a == "e2e/bmaas"
@@ -83,6 +93,11 @@ def pytest_cmdline_main(config: pytest.Config) -> None:
     return None
 
 
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Run the quarantined tests of the osac-test-infra list as expected failures (see tests/e2e/core/quarantine.py)."""
+    quarantine.apply(items)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Give each xdist worker its own log_file so records stay chronologically ordered.
 
@@ -99,9 +114,6 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "reference_networking: shared networking reference test")
     config.addinivalue_line("markers", "sanity: fast, low-risk smoke test suitable for every PR")
     config.addinivalue_line("markers", "regression: broader/slower coverage, run on a schedule or on demand")
-    config.addinivalue_line(
-        "markers", "serial: must run alone, not in parallel with other tests (e.g. exhausts a shared resource)"
-    )
     failure_report.register(config)
     # Worker attribution and fixture-reuse spans; inert without OpenTelemetry.
     telemetry.register(config)
@@ -136,8 +148,162 @@ def _apply_manifest(manifest: str) -> None:
     subprocess.run(["oc", "apply", "-f", "-"], input=manifest, text=True, capture_output=True, check=True, timeout=120)
 
 
+def _set_quota_default(grpc: GRPCClient, dimension: str, *, value: int = QUOTA_DEFAULT_VALUE) -> str:
+    """Set one dimension's default, retrying transient transport failures.
+
+    The seeding is the session's first private-API call, and the route may not
+    have converged yet after `helm --wait`, so it retries the way ensure_tenant
+    does. Returns the default's id.
+    """
+    return _retry_transport(
+        lambda: grpc.set_quota_default(dimension=dimension, value=value), f"set quota default for '{dimension}'"
+    )
+
+
+def _quota_default_dimensions(default_storage_tier: str) -> tuple[str, ...]:
+    """The dimensions the session seeds, including this installation's storage tier."""
+    return (
+        # The fixed dimensions every suite's creates add to.
+        "compute.vcpus",
+        "compute.memory_gib",
+        "storage.volumes",
+        "network.external_ips",
+        "network.nat_gateways",
+        "network.virtual_networks",
+        "images.count",
+        "caas.control_planes",
+        # The bare-metal worker types the CaaS and storage suites create.
+        "bare_metal.instances.ci-worker-bm",
+        "bare_metal.instances.ci-worker-bm-gpu",
+        # The installer-provided storage tier the VM suites place volumes on.
+        f"storage.{default_storage_tier}.gib",
+        # The GPU resource the VMaaS GPU tests attach to their VMs.
+        "compute.gpu.nvidia.com/gpu",
+    )
+
+
+@pytest.fixture(scope="session")
+def shared_storage(private_grpc: GRPCClient) -> None:
+    """Register the storage backend and tiers; a no-op unless OSAC_STORAGE_BACKEND_ENDPOINT is set."""
+    __tracebackhide__ = True  # the frame's locals hold the password
+    endpoint = os.environ.get("OSAC_STORAGE_BACKEND_ENDPOINT", "").strip()
+    if not endpoint:
+        return
+
+    def tier(var: str) -> str | None:
+        value = os.environ.get(var, "").strip()
+        return None if value in ("", "local") else value
+
+    ensure_storage_backend_and_tiers(
+        private_grpc,
+        backend_name=env("OSAC_STORAGE_BACKEND_NAME", "vast-lab"),
+        provider=env("OSAC_STORAGE_BACKEND_PROVIDER", "vast"),
+        endpoint=endpoint,
+        username=env("OSAC_STORAGE_BACKEND_USERNAME", ""),
+        password=env("OSAC_STORAGE_BACKEND_PASSWORD", ""),
+        nfs_tier=tier("OSAC_STORAGE_TIER"),
+        block_tier=tier("OSAC_STORAGE_BLOCK_TIER"),
+    )
+
+
 @pytest.fixture(scope="session", autouse=True)
-def cluster_tenants(namespace: str, k8s_hub_client: K8sClient) -> None:
+def quota_defaults(private_grpc: GRPCClient, default_storage_tier: str, shared_storage: None) -> None:
+    """Set generous default quota limits before the suite creates anything.
+
+    Quota is enforced in the request path when the deployment enables it: a
+    dimension with no default has limit 0, so every create would be refused,
+    and a fresh tenant could not even provision its default networking. The defaults are generous on
+    purpose; journeys that prove refusals set their own tighter limits. Types,
+    tiers and GPU resources created with random names set their dimension's
+    default where they are created (the GRPCClient creation helpers,
+    bmi_instance_type_for_tests, the networking suite's bmi_instance_type).
+
+    The defaults are installation configuration on a lab the run shares, not
+    resources a test owns, so the run puts the lab back the way it found it:
+    the controller's session hooks delete every default this fixture creates
+    and restore every value it changes (see _restore_quota_defaults). A
+    fixture teardown cannot do that, because pytest-xdist finalizes a worker's
+    fixtures when that worker runs its last test, while other workers may
+    still create resources that need the defaults.
+    """
+    for dimension in _quota_default_dimensions(default_storage_tier):
+        _set_quota_default(private_grpc, dimension)
+
+
+# The seeded dimensions' defaults as the controller found them, keyed by dimension: (id, value).
+# None means the snapshot failed, in which case the run leaves the lab alone rather than guess
+# which defaults it added.
+_quota_defaults_before: dict[str, tuple[str, int]] | None = None
+
+
+def _private_grpc_for_hooks() -> GRPCClient:
+    """A private-API client for the session hooks, which run outside the fixture graph."""
+    namespace = env("OSAC_NAMESPACE", "osac-devel")
+    service_account = env("OSAC_SERVICE_ACCOUNT", "admin")
+    cluster_domain = run("kubectl", "get", "ingress.config.openshift.io", "cluster", "-o", "jsonpath={.spec.domain}")
+    address = env(
+        "OSAC_FULFILLMENT_PRIVATE_ADDRESS",
+        _in_cluster_gatewayapi(namespace) or f"fulfillment-internal-api-{namespace}.{cluster_domain}:443",
+    )
+    token = run("oc", "create", "token", service_account, "-n", namespace, "--duration", "4h", "--as", "system:admin")
+    return GRPCClient(address=address, token=token)
+
+
+def _quota_default_values(grpc: GRPCClient) -> dict[str, tuple[str, int]]:
+    """The id and value of every seeded dimension's default that exists."""
+    values: dict[str, tuple[str, int]] = {}
+    for dimension in _quota_default_dimensions(env("OSAC_STORAGE_TIER", "local")):
+        existing = grpc.get_quota_default(dimension=dimension)
+        if existing is not None:
+            values[dimension] = (str(existing["id"]), int((existing.get("spec") or {}).get("value") or 0))
+    return values
+
+
+def _restore_quota_defaults(grpc: GRPCClient, before: dict[str, tuple[str, int]]) -> None:
+    """Delete the defaults the run created and put back the values it changed."""
+    for dimension in _quota_default_dimensions(env("OSAC_STORAGE_TIER", "local")):
+        current = grpc.get_quota_default(dimension=dimension)
+        if dimension in before:
+            value = before[dimension][1]
+            if current is None or int((current.get("spec") or {}).get("value") or 0) != value:
+                _set_quota_default(grpc, dimension, value=value)
+        elif current is not None:
+            grpc.delete_quota_default(default_id=str(current["id"]))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Remember the lab's quota defaults before any worker seeds them.
+
+    Only the controller can restore the lab: the workers run the seeding
+    fixtures and xdist finalizes each worker's fixtures as soon as it runs its
+    last test, while other workers may still be running. This hook runs before
+    xdist starts the workers, so the snapshot is the state the run found.
+    """
+    global _quota_defaults_before
+    if hasattr(session.config, "workerinput") or session.config.getoption("collectonly", False):
+        return
+    try:
+        _quota_defaults_before = _quota_default_values(_private_grpc_for_hooks())
+    except Exception as exc:
+        warnings.warn(f"cannot read the lab's quota defaults; leaving them as this run finds them: {exc}", stacklevel=2)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Restore the seeded quota defaults after the last worker exits."""
+    if hasattr(session.config, "workerinput") or session.config.getoption("collectonly", False):
+        return
+    if _quota_defaults_before is None:
+        return
+    try:
+        _restore_quota_defaults(_private_grpc_for_hooks(), _quota_defaults_before)
+    except Exception as exc:
+        warnings.warn(f"failed to restore the lab's quota defaults: {exc}", stacklevel=2)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cluster_tenants(quota_defaults: None, namespace: str, k8s_hub_client: K8sClient) -> None:
     """Apply the install namespace's Tenant and the shared Tenant before tests.
 
     The E2E workflows apply these two CRs between install and test; doing it
@@ -175,14 +341,41 @@ def cluster_domain() -> str:
     return run("kubectl", "get", "ingress.config.openshift.io", "cluster", "-o", "jsonpath={.spec.domain}")
 
 
+def _in_cluster_gatewayapi(namespace: str) -> str | None:
+    """The CIO-managed Gateway's Service DNS, or None.
+
+    In gatewayapi mode the release-namespace fulfillment Services have no
+    Envoy selector and the Routes off-cluster remain the browser path, so an
+    in-cluster runner (KUBERNETES_SERVICE_HOST set) dials the Gateway's own
+    Service instead — the same address the deployed callers use, exercising
+    the direct path the E2E harness runs on. Off-cluster runners keep the
+    Route hostname defaults; an explicit OSAC_FULFILLMENT_*_ADDRESS wins in
+    both cases.
+    """
+    if env("OSAC_INGRESS_DRIVER", "envoy") != "gatewayapi":
+        return None
+    if not os.environ.get("KUBERNETES_SERVICE_HOST"):
+        return None
+    gateway_name = env("OSAC_GATEWAY_NAME", f"osac-gateway-{namespace}")
+    class_name = env("OSAC_GATEWAY_CLASS_NAME", "openshift-default")
+    gateway_namespace = env("OSAC_GATEWAY_NAMESPACE", "openshift-ingress")
+    return f"{gateway_name}-{class_name}.{gateway_namespace}.svc:443"
+
+
 @pytest.fixture(scope="session")
 def fulfillment_address(namespace: str, cluster_domain: str) -> str:
-    return env("OSAC_FULFILLMENT_ADDRESS", f"fulfillment-api-{namespace}.{cluster_domain}:443")
+    return env(
+        "OSAC_FULFILLMENT_ADDRESS",
+        _in_cluster_gatewayapi(namespace) or f"fulfillment-api-{namespace}.{cluster_domain}:443",
+    )
 
 
 @pytest.fixture(scope="session")
 def fulfillment_private_address(namespace: str, cluster_domain: str) -> str:
-    return env("OSAC_FULFILLMENT_PRIVATE_ADDRESS", f"fulfillment-internal-api-{namespace}.{cluster_domain}:443")
+    return env(
+        "OSAC_FULFILLMENT_PRIVATE_ADDRESS",
+        _in_cluster_gatewayapi(namespace) or f"fulfillment-internal-api-{namespace}.{cluster_domain}:443",
+    )
 
 
 @pytest.fixture(scope="session")
@@ -245,30 +438,85 @@ def private_grpc(fulfillment_private_address: str, namespace: str, service_accou
 
 
 @pytest.fixture(scope="session")
-def caas_disk_image_version(private_grpc: GRPCClient) -> str:
-    """Explicit backed version for positive bare-metal CaaS scenarios."""
-    return ensure_caas_disk_image_version(private_grpc)
+def networking_provisioning_enabled(private_grpc: GRPCClient) -> bool:
+    """The provider networking mode the installation stored at its first start."""
+    return read_installed_networking_mode(private_grpc=private_grpc)
+
+
+@pytest.fixture
+def provider_networking_disabled(networking_provisioning_enabled: bool) -> None:
+    """Skip a test that only exercises the provider networking disabled contract."""
+    if networking_provisioning_enabled:
+        pytest.skip("Provider networking is enabled on this deployment")
+
+
+@pytest.fixture(scope="session")
+def caas_cluster_version(private_grpc: GRPCClient) -> dict[str, str]:
+    """Cluster version with a worker disk image for CaaS tests."""
+    return ensure_caas_cluster_version(private_grpc)
+
+
+@pytest.fixture(scope="session")
+def shared_external_ip_pool(private_grpc: GRPCClient) -> str | None:
+    """Ensure the shared routed ExternalIPPool is READY; a no-op unless OSAC_EXTERNAL_IP_POOL_CIDR is set."""
+    cidr = os.environ.get("OSAC_EXTERNAL_IP_POOL_CIDR", "").strip()
+    if not cidr:
+        return None
+    return ensure_external_ip_pool(private_grpc, name=env("OSAC_EXTERNAL_IP_POOL", "tenant-external-pool"), cidr=cidr)
+
+
+@pytest.fixture(scope="session")
+def shared_bmi_instance_type(private_grpc: GRPCClient) -> str | None:
+    """Ensure the shared BareMetalInstanceType; a no-op unless the type name and its host label are both set.
+
+    The one creator of that type, so every suite that resolves it (bmaas, references, networking)
+    sees it whatever order the session runs them in.
+    """
+    name = os.environ.get("OSAC_BMI_INSTANCE_TYPE", "").strip() or os.environ.get("OSAC_BM_HOST_TYPE", "").strip()
+    host_label = os.environ.get("OSAC_BMI_INSTANCE_TYPE_HOST_LABEL", "").strip()
+    if not name or not host_label:
+        return None
+    ensure_shared_bmi_instance_type(
+        private_grpc,
+        name=name,
+        host_label=host_label,
+        cores=int(env("OSAC_BMI_INSTANCE_TYPE_CORES", "4")),
+        memory_gb=int(env("OSAC_BMI_INSTANCE_TYPE_MEMORY_GB", "8")),
+        network_interface=env("OSAC_BMI_NETWORK_INTERFACE"),
+    )
+    return name
 
 
 @pytest.fixture(scope="session", autouse=True)
-def ensure_tenants(private_grpc: GRPCClient) -> None:
+def ensure_tenants(quota_defaults: None, private_grpc: GRPCClient, shared_external_ip_pool: str | None) -> None:
+    # The pool must be READY before a tenant onboards: default NAT needs it.
     for name in ("tenant1", "tenant2"):
         private_grpc.ensure_tenant(name=name)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _wait_for_default_subnets_ready(
-    ensure_jwt_users: None, setup_organization_memberships: None, grpc: GRPCClient, jwt_tenant: str
+def _wait_for_default_networking_ready(
+    ensure_jwt_users: None,
+    setup_organization_memberships: None,
+    grpc: GRPCClient,
+    private_grpc: GRPCClient,
+    jwt_tenant: str,
+    networking_provisioning_enabled: bool,
 ) -> None:
-    """Wait for tenant-default subnets to reach READY in the fulfillment database.
+    """Wait for tenant defaults, including the default SecurityGroup, to be READY.
 
     Tenant creation triggers the DefaultNetworkingProvisioner which creates a
-    default VirtualNetwork, Subnet, and SecurityGroup in SUBNET_STATE_PENDING.
-    The osac-operator marks the K8s CRs Ready, then the subnet feedback
-    controller syncs that state back to PostgreSQL.  Tests that implicitly
-    reference these subnets (e.g. BareMetalInstance creation inherits the
-    tenant's default subnet) hit FailedPrecondition if the DB update hasn't
-    landed yet.
+    default VirtualNetwork, Subnet, and SecurityGroup. The tenant's
+    DefaultNetworkingReady reaches AllResourcesReady or ProvisioningDisabled
+    after the configured defaults are READY. OSAC-5564 exposed a race where
+    the subnet became READY before its default SecurityGroup, causing Cluster
+    Create to reject requests that rely on defaults. Keep the subnet feedback
+    check as well because tests also resolve default subnets directly.
+
+    With provider networking disabled the accepted reason is narrowed to
+    ProvisioningDisabled, and onboarding must not have created a default
+    ExternalIP or NATGateway: disabled defaults are logical only and claim no
+    outbound NAT.
 
     Depends on ``ensure_jwt_users`` (which itself depends on ``ensure_tenants``)
     so that the ``grpc`` client's first call does not trigger JIT user
@@ -280,6 +528,16 @@ def _wait_for_default_subnets_ready(
     ``list_subnet_ids()`` returns an empty list (``WHERE tenant = $1``
     receives an empty string).
     """
+    # OSAC-5564: subnet readiness alone does not guarantee the matching default
+    # SecurityGroup is READY, which Cluster Create now requires for defaulting.
+    wait_for_tenant_default_networking_ready(
+        grpc=private_grpc,
+        tenant_name=jwt_tenant,
+        expected_reasons=None if networking_provisioning_enabled else {"ProvisioningDisabled"},
+    )
+    if not networking_provisioning_enabled:
+        assert_no_default_external_access(private_grpc=private_grpc, tenant=jwt_tenant)
+
     # Timeout must exceed 2x the operator's statusPollInterval (30s) to
     # accommodate two sequential polling cycles (VirtualNetwork -> Subnet).
     subnet_ids: list[str] = poll_until(
@@ -297,9 +555,8 @@ def _wait_for_default_subnets_ready(
 
 
 @pytest.fixture(scope="session", autouse=True)
-def ensure_jwt_users(ensure_tenants: None, private_grpc: GRPCClient) -> None:
-    """Pre-create users that JWT fixtures authenticate as, so JIT provisioning
-    doesn't race on concurrent first requests from xdist workers."""
+def ensure_jwt_users(setup_organization_memberships: None, private_grpc: GRPCClient) -> None:
+    """Provision JWT fixtures and bind the sample tenant administrators before tests log in."""
     for username, tenant in [
         ("tenant1_admin", "tenant1"),
         ("tenant1_user", "tenant1"),
@@ -316,6 +573,57 @@ def ensure_jwt_users(ensure_tenants: None, private_grpc: GRPCClient) -> None:
                     }
                 },
             )
+
+        if username.endswith("_admin"):
+            name = username.replace("_", "-")
+            binding_name = f"e2e-{name}"
+            user_filter = (
+                f'this.spec.username == "{username}" && this.metadata.tenant == "{tenant}"'
+                " && this.metadata.deletion_timestamp == null"
+            )
+            users = poll_until(
+                fn=lambda user_filter=user_filter: private_grpc.call(
+                    service=f"{PRIVATE_API}.Users/List", data={"filter": user_filter}
+                ),
+                until=lambda response: any(
+                    user.get("status", {}).get("keycloak_user_id") or user.get("status", {}).get("keycloakUserId")
+                    for user in response.get("items", [])
+                ),
+                retries=30,
+                delay=2,
+                description=f"Keycloak identity for {username}",
+                resource_kind=WaitResourceKind.USER,
+                resource_id=username,
+            )
+            user_id = next(
+                user["id"]
+                for user in users["items"]
+                if user.get("status", {}).get("keycloak_user_id") or user.get("status", {}).get("keycloakUserId")
+            )
+            payload = {
+                "object": {
+                    "metadata": {"name": binding_name, "tenant": tenant},
+                    "spec": {"role": {"name": "tenant-admin", "tenant": "shared"}, "users": [{"id": user_id}]},
+                }
+            }
+            try:
+                private_grpc.call(service=f"{PRIVATE_API}.RoleBindings/Create", data=payload)
+            except subprocess.CalledProcessError:
+                existing = private_grpc.call(
+                    service=f"{PRIVATE_API}.RoleBindings/List",
+                    data={"filter": f'this.metadata.name == "{binding_name}" && this.metadata.tenant == "{tenant}"'},
+                )
+                items = existing.get("items", [])
+                if len(items) != 1:
+                    raise
+                spec = items[0].get("spec", {})
+                role = spec.get("role", {})
+                if (
+                    role.get("name") != "tenant-admin"
+                    or role.get("tenant") != "shared"
+                    or [user.get("id") for user in spec.get("users", [])] != [user_id]
+                ):
+                    raise
 
 
 @pytest.fixture(scope="session")

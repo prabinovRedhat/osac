@@ -194,7 +194,7 @@ func (s *PrivateSubnetsServer) Delete(ctx context.Context,
 		return
 	}
 	if deleteAlreadyAccepted(subnet.GetMetadata()) {
-		return &privatev1.SubnetsDeleteResponse{}, nil
+		return &privatev1.SubnetsDeleteResponse{Object: subnet}, nil
 	}
 	if err = validateNotDefault(ctx, subnet.GetMetadata().GetLabels(), "subnet"); err != nil {
 		return
@@ -209,7 +209,11 @@ func (s *PrivateSubnetsServer) Delete(ctx context.Context,
 	if err = markDeleting(ctx, s.generic.dao, subnet); err != nil {
 		return
 	}
-	err = s.generic.Delete(ctx, request, &response)
+	object, err := s.generic.deleteObject(ctx, request)
+	if err != nil {
+		return
+	}
+	response = &privatev1.SubnetsDeleteResponse{Object: object}
 	return
 }
 
@@ -305,7 +309,8 @@ func (s *PrivateSubnetsServer) lockParent(ctx context.Context, subnet *privatev1
 	if ref == nil || key == "" {
 		return nil, grpcstatus.Errorf(grpccodes.InvalidArgument, "field 'spec.virtual_network' is required")
 	}
-	virtualNetwork, err := lockParentVirtualNetwork(ctx, s.guards, s.virtualNetworks, key, subnet.GetMetadata())
+	virtualNetwork, err := lockParentVirtualNetwork(ctx, s.guards, s.virtualNetworks,
+		ref.GetId(), ref.GetName(), subnet.GetMetadata())
 	if err != nil {
 		return nil, err
 	}
@@ -320,9 +325,10 @@ func (s *PrivateSubnetsServer) lockParent(ctx context.Context, subnet *privatev1
 // new record, with the caller-scoped DAO, then locks it by ID and checks that it is READY and not being deleted. A
 // missing VirtualNetwork, or one of another tenant or project, fails with INVALID_ARGUMENT.
 func lockParentVirtualNetwork(ctx context.Context, guards *networkingGuards,
-	scoped *dao.GenericDAO[*privatev1.VirtualNetwork], key string, owner *privatev1.Metadata) (
+	scoped *dao.GenericDAO[*privatev1.VirtualNetwork], id, name string, owner *privatev1.Metadata) (
 	*privatev1.VirtualNetwork, error) {
-	match, err := findInScope(ctx, scoped, owner.GetTenant(), owner.GetProject(), key)
+	key := referenceIdentifier(id, name)
+	match, err := findInScope(ctx, scoped, owner.GetTenant(), owner.GetProject(), "VirtualNetwork", id, name)
 	if err != nil {
 		return nil, err
 	}

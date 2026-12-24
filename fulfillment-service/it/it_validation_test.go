@@ -28,7 +28,7 @@ import (
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
-var _ = Describe("Protovalidate validation", func() {
+var _ = Describe("Protovalidate validation", Label("area:core"), func() {
 	var (
 		ctx            context.Context
 		tenantClient   privatev1.TenantsClient
@@ -323,6 +323,7 @@ var _ = Describe("Protovalidate validation", func() {
 					Title: "Updated Title",
 				}.Build(),
 			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"metadata.name", "spec.title"}},
 		}.Build())
 
 		Expect(err).To(HaveOccurred())

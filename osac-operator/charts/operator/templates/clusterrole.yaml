@@ -18,17 +18,21 @@ rules:
   - patch
   - update
   - watch
+# The management registry probe runs an image-pull Pod with a per-Cluster
+# pull-secret copy in the ClusterOrder namespace, then deletes both.
 - apiGroups:
   - ""
   resources:
   - secrets
   verbs:
   - create
+  - delete
   - get
   - list
+  - update
   - watch
-{{- if .Values.ignition.trustIngressCA }}
 # Only read the OpenShift-managed ingress trust bundle (no Secret access).
+# ClusterOrder management Route probes use it independently of ignition trust.
 - apiGroups:
   - ""
   resources:
@@ -37,7 +41,6 @@ rules:
   - default-ingress-cert
   verbs:
   - get
-{{- end }}
 - apiGroups:
   - agent-install.openshift.io
   resources:
@@ -54,11 +57,15 @@ rules:
   - services
   verbs:
   - get
+  - list
+  - watch
 - apiGroups:
   - ""
   resources:
   - pods
   verbs:
+  - create
+  - delete
   - get
   - list
   - watch
@@ -100,6 +107,22 @@ rules:
   - update
   - watch
 - apiGroups:
+  - agent-install.openshift.io
+  resources:
+  - nmstateconfigs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - capi-provider.agent-install.openshift.io
+  resources:
+  - agentmachines
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - hypershift.openshift.io
   resources:
   - hostedclusters
@@ -126,6 +149,13 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
 - apiGroups:
   - kubevirt.io
   resources:

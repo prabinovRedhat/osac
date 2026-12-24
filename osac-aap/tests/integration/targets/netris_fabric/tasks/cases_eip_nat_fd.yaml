@@ -317,26 +317,3 @@
   ansible.builtin.assert:
     that: nf_writes == []
     quiet: true
-
-- name: Ingress - reserve_cluster_ingress_ip is final and calls Netris not at all
-  ansible.builtin.include_tasks: run_task.yaml
-  vars:
-    nf_task: reserve_cluster_ingress_ip
-    sft_label: ingress-reserve
-    sft_expect: final
-    sft_message_search: "not supported by the Netris Fabric Manager yet"
-    nf_job: "{{ nf_ingress_job }}"
-
-- name: Ingress - release_cluster_ingress_ip is a no-op that calls Netris not at all
-  ansible.builtin.include_tasks: run_task.yaml
-  vars:
-    nf_task: release_cluster_ingress_ip
-    sft_label: ingress-release
-    sft_expect: success
-    nf_job: "{{ nf_ingress_job }}"
-    nf_result: {}
-
-- name: Ingress - neither call reached Netris
-  ansible.builtin.assert:
-    that: nf_calls == []
-    quiet: true

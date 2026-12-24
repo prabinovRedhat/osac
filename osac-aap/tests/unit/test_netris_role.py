@@ -13,6 +13,7 @@ import http.server
 import importlib.util
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
@@ -35,7 +36,7 @@ MANAGER = {"name": "netris", "type": "fabric", "ansible_role": "osac.templates.n
 GOOD_ENV = {
     "NETRIS_CONTROLLER_URL": "https://netris.example.test",
     "NETRIS_USERNAME": "osac",
-    "NETRIS_PASSWORD": "pw-not-a-secret",
+    "NETRIS_PASSWORD": secrets.token_urlsafe(32),
     "NETRIS_SITE_ID": "1",
     "NETRIS_TENANT_ID": "2",
     "NETRIS_MGMT_VPC_ID": "3",
@@ -297,7 +298,7 @@ def test_a_missing_setting_is_retryable_and_named(tmp_path: Path, variable: str)
     message = assert_error(rc, stats, retryable=True)
     assert "Missing or malformed setting in network-fulfillment-ig" in message
     assert variable in message
-    assert "pw-not-a-secret" not in message
+    assert GOOD_ENV["NETRIS_PASSWORD"] not in message
 
 
 def test_a_setting_the_task_does_not_need_is_not_checked(tmp_path: Path) -> None:

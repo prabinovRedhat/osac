@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	clnt "sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,8 +35,8 @@ import (
 // VolumeFeedbackReconciler syncs Volume CR status from the hub cluster back
 // to the fulfillment-service via the private Volumes gRPC API. It maps CRD
 // phases to proto states and copies vendor-assigned fields (vendorVolumeID,
-// provider, protocol, and a tenant-safe failure message) so the
-// fulfillment-service inventory stays current.
+// provider, protocol, and the VendorProvisioned condition failure message)
+// so the fulfillment-service inventory stays current.
 type VolumeFeedbackReconciler struct {
 	bridge          *feedback.Bridge[*v1alpha1.Volume, *privatev1.Volume]
 	volumeNamespace string
@@ -211,16 +212,63 @@ func syncVolumePhase(obj *v1alpha1.Volume, remote *privatev1.Volume) error {
 	return nil
 }
 
-// syncVolumeStatusMessage exposes only a stable, tenant-safe failure message
-// through the fulfillment API. Detailed vendor errors remain in the operator
-// condition and logs, rather than being copied into a client-visible API
-// response. Clear stale messages once a volume is no longer failed.
+// syncVolumeStatusMessage projects volume feedback into the tenant-visible API.
+// VAST NFS configuration and recovery details stay on the Volume conditions.
 func syncVolumeStatusMessage(obj *v1alpha1.Volume, remote *privatev1.Volume) {
+	status := remote.GetStatus()
 	if obj.Status.Phase == v1alpha1.VolumePhaseFailed {
-		remote.GetStatus().SetMessage("volume provisioning failed")
+		if isVASTNFSVolume(obj) {
+			status.SetMessage(volumeProvisioningFailedMessage)
+		} else {
+			status.SetMessage(failedProvisioningMessage(obj.Status.Conditions))
+		}
 		return
 	}
-	remote.GetStatus().ClearMessage()
+	for i := range obj.Status.Conditions {
+		condition := obj.Status.Conditions[i]
+		if condition.Status != metav1.ConditionFalse || condition.Message == "" {
+			continue
+		}
+		switch condition.Type {
+		case string(v1alpha1.VolumeConditionVASTNFSPreparationReady):
+		case string(v1alpha1.VolumeConditionVendorProvisioned):
+			switch condition.Reason {
+			case vastNFSReasonCreateOutcomeUnknown, vastNFSReasonCleanupBlocked, vendorDeletionRetryingReason,
+				vastNFSReasonVendorControllerNotConfigured, vastNFSReasonVendorControllerUnreachable,
+				vastNFSReasonDeletionConfigInvalid, vendorCSITrustUnavailableReason:
+			default:
+				continue
+			}
+		default:
+			continue
+		}
+		switch status.GetState() {
+		case privatev1.VolumeState_VOLUME_STATE_CREATING:
+			status.SetMessage("Volume provisioning is waiting for storage.")
+			return
+		case privatev1.VolumeState_VOLUME_STATE_DELETING:
+			status.SetMessage("Volume deletion is waiting for storage.")
+			return
+		}
+		break
+	}
+	status.ClearMessage()
+}
+
+const volumeProvisioningFailedMessage = "volume provisioning failed"
+
+// failedProvisioningMessage returns the message of the VendorProvisioned
+// condition when it reports False, copied as-is without parsing. It falls
+// back to a stable generic message when no such condition exists, the
+// condition is not False, or its message is empty.
+func failedProvisioningMessage(conditions []metav1.Condition) string {
+	for i := range conditions {
+		if conditions[i].Type == string(v1alpha1.VolumeConditionVendorProvisioned) &&
+			conditions[i].Status == metav1.ConditionFalse && conditions[i].Message != "" {
+			return conditions[i].Message
+		}
+	}
+	return volumeProvisioningFailedMessage
 }
 
 // syncVolumeVendorFields copies the vendor-assigned identifiers (and vendor

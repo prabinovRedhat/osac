@@ -136,6 +136,34 @@ var _ = Describe("discovery ignition TLS", func() {
 		Expect(string(body)).To(Equal(`{"ignition":true}`))
 	})
 
+	It("uses the ingress CA for management TLS when discovery trust is disabled", func() {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"management":true}`))
+		}))
+		defer srv.Close()
+		Expect(os.Setenv(envIgnitionTrustIngressCA, "false")).To(Succeed())
+		bundle := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		reader := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "default-ingress-cert", Namespace: "openshift-config-managed"},
+			Data:       map[string]string{"ca-bundle.crt": string(bundle)},
+		}).Build()
+
+		roots, err := newManagementTrustRootCAs(reader)
+		Expect(err).NotTo(HaveOccurred())
+		fetcher, err := newDiscoveryIgnitionFetcherWithRoots(roots)
+		Expect(err).NotTo(HaveOccurred())
+		body, err := fetcher.FetchIgnition(context.Background(), srv.URL)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(body)).To(Equal(`{"management":true}`))
+	})
+
+	It("uses system roots when the OpenShift ingress CA ConfigMap is absent", func() {
+		reader := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).Build()
+		roots, err := newManagementTrustRootCAs(reader)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(roots).NotTo(BeNil())
+	})
+
 	It("fails closed when the ingress CA ConfigMap is missing", func() {
 		Expect(os.Setenv(envIgnitionTrustIngressCA, "true")).To(Succeed())
 		_, err := newDiscoveryIgnitionFetcher(fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).Build())
@@ -334,6 +362,59 @@ var _ = Describe("setupAddOnOperatorController", func() {
 	})
 })
 
+var _ = Describe("CSI install configuration", func() {
+	BeforeEach(func() {
+		for _, variable := range []string{envCSIInstallEnabled, envCSIInstallProvisionTemplate, envAAPTemplatePrefix} {
+			originalValue, wasSet := os.LookupEnv(variable)
+			DeferCleanup(func() {
+				if wasSet {
+					Expect(os.Setenv(variable, originalValue)).To(Succeed())
+					return
+				}
+				Expect(os.Unsetenv(variable)).To(Succeed())
+			})
+			Expect(os.Unsetenv(variable)).To(Succeed())
+		}
+	})
+
+	It("is disabled by default", func() {
+		Expect(csiInstallEnabled()).To(BeFalse())
+	})
+
+	It("is enabled by OSAC_CSI_INSTALL_ENABLED", func() {
+		Expect(os.Setenv(envCSIInstallEnabled, "true")).To(Succeed())
+		Expect(csiInstallEnabled()).To(BeTrue())
+	})
+
+	It("derives the template from the AAP template prefix", func() {
+		Expect(csiInstallProvisionTemplate()).To(Equal("osac-install-cluster-csi"))
+		Expect(os.Setenv(envAAPTemplatePrefix, "acme")).To(Succeed())
+		Expect(csiInstallProvisionTemplate()).To(Equal("acme-install-cluster-csi"))
+	})
+
+	It("uses OSAC_CSI_INSTALL_AAP_PROVISION_TEMPLATE when set", func() {
+		Expect(os.Setenv(envAAPTemplatePrefix, "acme")).To(Succeed())
+		Expect(os.Setenv(envCSIInstallProvisionTemplate, "custom-csi-install")).To(Succeed())
+		Expect(csiInstallProvisionTemplate()).To(Equal("custom-csi-install"))
+	})
+
+	It("registers the CSI install controller with the manager", func() {
+		scheme := runtime.NewScheme()
+		Expect(osacv1alpha1.AddToScheme(scheme)).To(Succeed())
+		localManager, err := ctrl.NewManager(&rest.Config{Host: "https://127.0.0.1"}, ctrl.Options{
+			Scheme:  scheme,
+			Metrics: metricsserver.Options{BindAddress: "0"},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		manager, err := mcmanager.WithMultiCluster(localManager, nil)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(setupCSIInstallController(manager, provisioning.DefaultMaxJobHistory)).To(Succeed())
+		Expect(setupCSIInstallController(manager, provisioning.DefaultMaxJobHistory)).
+			To(MatchError(ContainSubstring("clusterorder-csi-install")))
+	})
+})
+
 var _ = Describe("startComponents", func() {
 	It("should succeed with manager only (no remote cluster or provider)", func() {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -506,6 +587,15 @@ var _ = Describe("parseVendorControllers", func() {
 		}))
 	})
 
+	It("accepts protocol-specific provider routes", func() {
+		m, err := parseVendorControllers("vast=vast-block.svc:50051,vast/nfs=vast-nfs.svc:50052")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(m).To(Equal(map[string]string{
+			"vast":     "vast-block.svc:50051",
+			"vast/nfs": "vast-nfs.svc:50052",
+		}))
+	})
+
 	It("skips empty pairs from trailing or doubled commas", func() {
 		m, err := parseVendorControllers("vast=vast.svc:50051,,")
 		Expect(err).ToNot(HaveOccurred())
@@ -545,7 +635,12 @@ var _ = Describe("newVendorProvisionerRegistry", func() {
 			client,
 			client,
 			"osac-system",
-			map[string]string{"vast": "vast.svc:50051", "netapp": "netapp.svc:50052"},
+			map[string]string{
+				"vast":     "vast-block.svc:50051",
+				"vast/nfs": "vast-nfs.svc:50051",
+				"netapp":   "netapp.svc:50052",
+			},
+			"",
 		)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(registry).To(HaveLen(2))
@@ -555,6 +650,90 @@ var _ = Describe("newVendorProvisionerRegistry", func() {
 		Expect(registry["netapp"]).To(BeNil())
 	})
 
+	It("passes protocol-specific VAST endpoints to its provisioner", func() {
+		endpoints := map[string]string{
+			"vast":       "vast-block.svc:50051",
+			"vast/block": "vast-block-specific.svc:50051",
+			"vast/nfs":   "vast-nfs.svc:50052",
+			"pure":       "pure.svc:50053",
+		}
+
+		Expect(vastVendorControllerEndpoints(endpoints)).To(Equal(map[string]string{
+			"vast":       "vast-block.svc:50051",
+			"vast/block": "vast-block-specific.svc:50051",
+			"vast/nfs":   "vast-nfs.svc:50052",
+		}))
+	})
+
+	It("preserves a VAST block-only scoped route", func() {
+		Expect(vastVendorControllerEndpoints(map[string]string{
+			"vast/block": "vast-block.svc:50051",
+		})).To(Equal(map[string]string{"vast/block": "vast-block.svc:50051"}))
+	})
+
+	It("registers VAST when only a protocol-specific controller endpoint is configured", func() {
+		client := fake.NewClientBuilder().Build()
+		registry, err := newVendorProvisionerRegistry(
+			client,
+			client,
+			"osac-system",
+			map[string]string{"vast/nfs": "vast-nfs.svc:50051"},
+			"",
+		)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry).To(HaveLen(1))
+		Expect(registry["vast"]).To(BeAssignableToTypeOf(&controller.VastVendorProvisioner{}))
+		provisioner := registry["vast"].(*controller.VastVendorProvisioner)
+		Expect(provisioner.ValidateRoute("vast", osacv1alpha1.VolumeProtocolNFS)).
+			To(MatchError(controller.ErrVendorCSITrustUnavailable))
+	})
+
+	It("registers VAST when only the explicit block controller endpoint is configured", func() {
+		client := fake.NewClientBuilder().Build()
+		registry, err := newVendorProvisionerRegistry(
+			client,
+			client,
+			"osac-system",
+			map[string]string{"vast/block": "vast-block.svc:50051"},
+			"",
+		)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry).To(HaveLen(1))
+		Expect(registry["vast"]).To(BeAssignableToTypeOf(&controller.VastVendorProvisioner{}))
+	})
+
+	It("registers one VAST provisioner for the block and NFS routes", func() {
+		client := fake.NewClientBuilder().Build()
+		registry, err := newVendorProvisionerRegistry(client, client, "osac-system",
+			map[string]string{"vast": "vast-block.svc:50051", "vast/nfs": "vast-nfs.svc:50052"}, "")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry).To(HaveLen(1))
+		Expect(registry["vast"]).To(BeAssignableToTypeOf(&controller.VastVendorProvisioner{}))
+	})
+
+	It("registers VAST from a protocol route and LVMS together", func() {
+		client := fake.NewClientBuilder().Build()
+		registry, err := newVendorProvisionerRegistry(client, client, "osac-system",
+			map[string]string{"vast/nfs": "vast-nfs.svc:50051", "lvms": "none"}, "")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry).To(HaveLen(2))
+		Expect(registry["vast"]).To(BeAssignableToTypeOf(&controller.VastVendorProvisioner{}))
+		Expect(registry["lvms"]).To(BeAssignableToTypeOf(&controller.LvmsVendorProvisioner{}))
+	})
+
+	It("seeds an unimplemented provider once for a protocol route", func() {
+		client := fake.NewClientBuilder().Build()
+		registry, err := newVendorProvisionerRegistry(client, client, "osac-system",
+			map[string]string{"netapp/nfs": "netapp-nfs.svc:50051"}, "")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(registry).To(HaveLen(1))
+		provisioner, ok := registry["netapp"]
+		Expect(ok).To(BeTrue())
+		Expect(provisioner).To(BeNil())
+	})
+
 	It("registers LVMS from its configured provider key", func() {
 		client := fake.NewClientBuilder().Build()
 		registry, err := newVendorProvisionerRegistry(
@@ -562,6 +741,7 @@ var _ = Describe("newVendorProvisionerRegistry", func() {
 			client,
 			"osac-system",
 			map[string]string{"lvms": "none"},
+			"",
 		)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(registry).To(HaveLen(1))
@@ -575,6 +755,7 @@ var _ = Describe("newVendorProvisionerRegistry", func() {
 			client,
 			"",
 			map[string]string{"lvms": "none", "vast": "vast.svc:50051"},
+			"",
 		)
 
 		Expect(err).To(MatchError(ContainSubstring("storage config namespace is required")))
@@ -590,6 +771,7 @@ var _ = Describe("newVendorProvisionerRegistry", func() {
 			client,
 			"osac-system",
 			map[string]string{"netapp": "netapp.svc:50052"},
+			"",
 		)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(registry).To(HaveLen(1))
@@ -662,7 +844,7 @@ var _ = Describe("newClusterFromKubeconfig", func() {
 	BeforeEach(func() {
 		localScheme := runtime.NewScheme()
 		remoteScheme = runtime.NewScheme()
-		addSchemesForRemoteControllers(localScheme, remoteScheme, true, true, true, true)
+		addSchemesForRemoteControllers(localScheme, remoteScheme, false, false, false, true, true, false)
 	})
 
 	It("rejects empty or whitespace-only kubeconfig paths without falling back to in-cluster config", func() {
@@ -786,7 +968,7 @@ var _ = Describe("addSchemesForRemoteControllers", func() {
 	It("registers StorageClass on remoteScheme and HostedControlPlane/BareMetalInstance on localScheme", func() {
 		localScheme := runtime.NewScheme()
 		remoteScheme := runtime.NewScheme()
-		addSchemesForRemoteControllers(localScheme, remoteScheme, false, false, true, true)
+		addSchemesForRemoteControllers(localScheme, remoteScheme, false, false, false, true, true, false)
 
 		Expect(remoteScheme.Recognizes(storagev1.SchemeGroupVersion.WithKind("StorageClass"))).To(BeTrue())
 		Expect(localScheme.Recognizes(hypershiftv1beta1.GroupVersion.WithKind("HostedControlPlane"))).To(BeTrue())

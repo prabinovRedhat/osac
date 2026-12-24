@@ -891,6 +891,63 @@ var _ = Describe("Private external IP attachments server", func() {
 			Expect(response.GetObject().GetSpec().GetBaremetalInstance().GetId()).To(Equal(bmi.GetId()))
 		})
 
+		It("Rejects non-ready BareMetalInstance targets without persisting attachments", func() {
+			eip := createExternalIPInState(ctx, externalIPDao, sharedPool.GetId(),
+				privatev1.ExternalIPState_EXTERNAL_IP_STATE_ALLOCATED, false)
+
+			for _, tc := range []struct {
+				name string
+				edit func(*privatev1.BareMetalInstance)
+			}{
+				{
+					name: "not running",
+					edit: func(instance *privatev1.BareMetalInstance) {
+						instance.GetStatus().SetState(privatev1.BareMetalInstanceState_BARE_METAL_INSTANCE_STATE_STARTING)
+					},
+				},
+				{
+					name: "no network address",
+					edit: func(instance *privatev1.BareMetalInstance) {
+						instance.GetStatus().SetNetworkAttachmentStatuses(nil)
+					},
+				},
+				{
+					name: "deleting",
+					edit: func(instance *privatev1.BareMetalInstance) {
+						instance.GetMetadata().SetFinalizers([]string{"test-finalizer"})
+					},
+				},
+			} {
+				By(tc.name)
+				bmi := createBareMetalInstanceInState(ctx, bareMetalInstanceDao)
+				tc.edit(bmi)
+				bmi.GetStatus().SetStateTransitionTime(timestamppb.New(time.Now().Add(time.Minute)))
+				_, err := bareMetalInstanceDao.Update().SetObject(bmi).Do(ctx)
+				Expect(err).ToNot(HaveOccurred())
+				if tc.name == "deleting" {
+					_, err = bareMetalInstanceDao.Delete().SetId(bmi.GetId()).Do(ctx)
+					Expect(err).ToNot(HaveOccurred())
+				}
+
+				_, err = server.Create(ctx, privatev1.ExternalIPAttachmentsCreateRequest_builder{
+					Object: privatev1.ExternalIPAttachment_builder{
+						Metadata: privatev1.Metadata_builder{
+							Name: fmt.Sprintf("bmi-readiness-%s", uuid.NewString()[:8]),
+						}.Build(),
+						Spec: privatev1.ExternalIPAttachmentSpec_builder{
+							ExternalIp:        privatev1.ExternalIPLocalReference_builder{Id: eip.GetId()}.Build(),
+							BaremetalInstance: privatev1.BareMetalInstanceLocalReference_builder{Id: bmi.GetId()}.Build(),
+						}.Build(),
+					}.Build(),
+				}.Build())
+				Expect(grpcstatus.Code(err)).To(Equal(grpccodes.FailedPrecondition), tc.name)
+
+				attachments, listErr := server.lifecycle.externalIPAttachmentDao.List().Do(ctx)
+				Expect(listErr).ToNot(HaveOccurred())
+				Expect(attachments.GetItems()).To(BeEmpty(), tc.name)
+			}
+		})
+
 		It("Lists external IP attachments", func() {
 			eip1 := createExternalIPInState(ctx, externalIPDao, sharedPool.GetId(),
 				privatev1.ExternalIPState_EXTERNAL_IP_STATE_ALLOCATED, false)
@@ -1050,10 +1107,12 @@ var _ = Describe("Private external IP attachments server", func() {
 			}.Build())
 			Expect(err).ToNot(HaveOccurred())
 
-			_, err = server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{
+			deleteResponse, err := server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{
 				Id: createResponse.GetObject().GetId(),
 			}.Build())
 			Expect(err).ToNot(HaveOccurred())
+			Expect(deleteResponse.GetObject().GetId()).To(Equal(createResponse.GetObject().GetId()))
+			Expect(deleteResponse.GetObject().GetMetadata().GetDeletionTimestamp()).ToNot(BeNil())
 		})
 
 		It("Signals an external IP attachment", func() {
@@ -1520,6 +1579,18 @@ var _ = Describe("Private external IP attachments server", func() {
 		_, err = server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{Id: first.GetObject().GetId()}.Build())
 		Expect(err).NotTo(HaveOccurred())
 
+		By("a repeated delete of the held attachment returns it and changes nothing")
+		heldID := first.GetObject().GetId()
+		beforeRepeat, err := server.Get(ctx, privatev1.ExternalIPAttachmentsGetRequest_builder{Id: heldID}.Build())
+		Expect(err).NotTo(HaveOccurred())
+		repeated, err := server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{Id: heldID}.Build())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(repeated.GetObject().GetId()).To(Equal(heldID))
+		Expect(repeated.GetObject().GetMetadata().GetDeletionTimestamp()).ToNot(BeNil())
+		afterRepeat, err := server.Get(ctx, privatev1.ExternalIPAttachmentsGetRequest_builder{Id: heldID}.Build())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(proto.Equal(beforeRepeat.GetObject(), afterRepeat.GetObject())).To(BeTrue())
+
 		_, err = server.Create(ctx, privatev1.ExternalIPAttachmentsCreateRequest_builder{
 			Object: privatev1.ExternalIPAttachment_builder{
 				Metadata: privatev1.Metadata_builder{Name: fmt.Sprintf("test-%s", uuid.NewString()[:8])}.Build(),
@@ -1695,10 +1766,14 @@ var _ = Describe("Private external IP attachments server", func() {
 			}.Build())
 			Expect(err).ToNot(HaveOccurred())
 
-			_, err = server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{
+			deleteResponse, err := server.Delete(ctx, privatev1.ExternalIPAttachmentsDeleteRequest_builder{
 				Id: createResp.GetObject().GetId(),
 			}.Build())
 			Expect(err).ToNot(HaveOccurred())
+			deleted := deleteResponse.GetObject()
+			Expect(deleted).ToNot(BeNil())
+			Expect(deleted.GetId()).To(Equal(createResp.GetObject().GetId()))
+			Expect(deleted.GetMetadata().GetDeletionTimestamp()).ToNot(BeNil())
 
 			ipResp, err := externalIPDao.Get().SetId(eip.GetId()).Do(ctx)
 			Expect(err).ToNot(HaveOccurred())
@@ -1754,6 +1829,12 @@ var _ = Describe("Private external IP attachments server", func() {
 			}.Build())
 			Expect(grpcstatus.Code(err)).To(Equal(grpccodes.InvalidArgument))
 			Expect(err).To(MatchError(ContainSubstring("belongs to tenant")))
+
+			attachments, listErr := server.List(ctx, privatev1.ExternalIPAttachmentsListRequest_builder{
+				Filter: proto.String(`this.metadata.name == "cross-tenant-attachment"`),
+			}.Build())
+			Expect(listErr).ToNot(HaveOccurred())
+			Expect(attachments.GetItems()).To(BeEmpty())
 		})
 	})
 })

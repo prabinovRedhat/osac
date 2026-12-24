@@ -24,6 +24,8 @@ import (
 	"github.com/IBM/sarama"
 	"github.com/go-logr/logr"
 
+	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
+
 	"github.com/osac-project/osac-metering/internal/database"
 	"github.com/osac-project/osac-metering/internal/heartbeat"
 	"github.com/osac-project/osac-metering/internal/metrics"
@@ -96,6 +98,10 @@ type Round struct {
 	// catchUpBatch bounds one catch-up pass; tests shrink it.
 	catchUpBatch int
 
+	// eventPrefix is fulfillment's event-topic prefix. The round reads that topic's end
+	// to decide whether the fold has caught up.
+	eventPrefix string
+
 	// crashAfterGroups, when nonzero, stops catch-up with ErrCrashed after that many round
 	// groups have committed, as a pod kill would. For tests only.
 	crashAfterGroups int
@@ -103,7 +109,8 @@ type Round struct {
 
 // New creates a round runner. The client reads topic watermarks; the consumer reads the
 // heartbeat topic during catch-up. The rulesGate's read side brackets every tick; the
-// service's rules check holds the write side.
+// service's rules check holds the write side. eventPrefix is fulfillment's event-topic
+// prefix; empty uses the default.
 func New(
 	store *database.Store,
 	calculator Calculator,
@@ -111,10 +118,12 @@ func New(
 	consumer sarama.Consumer,
 	logger logr.Logger,
 	rulesGate *sync.RWMutex,
+	eventPrefix string,
 ) (*Round, error) {
 	return &Round{
 		store: store, calculator: calculator, client: client, consumer: consumer, logger: logger,
 		rulesGate: rulesGate, eventTarget: map[string]int64{}, catchUpBatch: CatchUpBatch,
+		eventPrefix: topics.ResolvePrefix(eventPrefix),
 	}, nil
 }
 
@@ -231,16 +240,32 @@ func (r *Round) Once(ctx context.Context, tenant string, roundTime time.Time) er
 		return nil
 	}
 
-	billingID, _, err := database.LatestFactValue(
-		ctx, tx, tenant, database.BillingResourceType, tenant, database.BillingField,
+	billing, err := database.LatestFactValues(
+		ctx, tx, tenant, database.BillingResourceType, tenant,
+		database.BillingField, database.BillingStateField,
 	)
 	if err != nil {
 		return err
 	}
+	billingID := billing[database.BillingField]
+	if billingID != "" {
+		billingState := billing[database.BillingStateField]
+		connected := billingState == privatev1.TenantBillingState_TENANT_BILLING_STATE_CONNECTED.String()
+		billingOff := billingState == privatev1.TenantBillingState_TENANT_BILLING_STATE_BILLING_NOT_CONFIGURED.String()
+		if !connected && !billingOff {
+			// Heartbeats name the account while the tenant is connected to it, and keep
+			// a tenant-configured token while billing is off and no assignment exists.
+			// A tenant with no stored billing state yet is not attributed until its next
+			// event carries one.
+			r.logger.Info("billing account not attributed: billing state is not connected or billing off",
+				"tenant", tenant, "billing_state", billingState)
+			billingID = ""
+		}
+	}
 	if err := r.compare(ctx, tx, tenant, progress, roundTime, billingID); err != nil {
 		return err
 	}
-	if err := database.SetLastRound(ctx, tx, tenant, roundTime, progress.EventOffset); err != nil {
+	if err := database.SetLastRound(ctx, tx, tenant, roundTime, progress.EventOffset, r.eventPrefix+tenant); err != nil {
 		return err
 	}
 	// The round's own commit supersedes the replay's id memory: every heartbeat on
@@ -258,7 +283,7 @@ func (r *Round) Once(ctx context.Context, tenant string, roundTime time.Time) er
 // and the tenant would never bill. Once the fold reaches the target the round proceeds, even
 // though newer events exist; the next round captures a fresh target.
 func (r *Round) eventsFolded(ctx context.Context, tenant string, offset int64) (bool, error) {
-	high, err := r.client.GetOffset(topics.Events(tenant), 0, sarama.OffsetNewest)
+	high, err := r.client.GetOffset(r.eventPrefix+tenant, 0, sarama.OffsetNewest)
 	if err != nil {
 		return false, fmt.Errorf("reading the event topic end: %w", err)
 	}
@@ -483,9 +508,10 @@ func (r *Round) scanResources(
 	}
 
 	// Resources with facts the previous round has not used: written after its event
-	// offset, or dated after its time, because a writer's clock can run ahead.
+	// offset on the current topic, or dated after its time, because a writer's clock
+	// can run ahead. Offsets from an earlier topic do not count.
 	newFacts, err := database.ResourcesWithNewFacts(
-		ctx, tx, tenant, progress.LastRoundEventOffset, *progress.LastRoundTime,
+		ctx, tx, tenant, progress.TopicGeneration, progress.LastRoundEventOffset, *progress.LastRoundTime,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -581,7 +607,8 @@ func tenantResources(
 }
 
 // metered reports whether a history row is a resource the round bills. The tenant billing
-// id is stored as history so later rounds can read it, and it is not a metered resource.
+// id and state are stored as history so later rounds can read them, and they are not metered
+// resources.
 func metered(key database.LedgerKey) bool {
 	return key.ResourceType != database.BillingResourceType
 }

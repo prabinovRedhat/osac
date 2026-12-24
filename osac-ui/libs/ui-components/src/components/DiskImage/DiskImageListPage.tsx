@@ -1,135 +1,42 @@
 import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Checkbox,
-  MenuToggle,
-  SearchInput,
-  Select,
-  SelectList,
-  SelectOption,
-  Toolbar,
+  EmptyState,
+  EmptyStateBody,
+  Gallery,
+  GalleryItem,
+  Stack,
+  StackItem,
   ToolbarContent,
+  ToolbarFilter,
   ToolbarGroup,
   ToolbarItem,
+  ToolbarToggleGroup,
 } from '@patternfly/react-core';
+import RhUiFilterFillIcon from '@patternfly/react-icons/dist/esm/icons/rh-ui-filter-fill-icon';
 
 import { Architecture, DiskImageLifecycle, DiskImages, GuestOSFamily } from '@osac/types';
 import { Tenants } from '@osac/types/private';
+import ListPageToolbar from '@osac/ui-components/components/Page/ListPageToolbar';
 import CreateButton from '@osac/ui-components/components/Primitives/CreateButton.tsx';
+import DebounceSearchInput from '@osac/ui-components/components/Primitives/DebounceSearchInput';
+import MultiSelectFilter, {
+  FilterOption,
+} from '@osac/ui-components/components/Primitives/MultiSelectFilter';
+import SingleSelectFilter from '@osac/ui-components/components/Primitives/SingleSelectFilter';
+import ViewSwitcher from '@osac/ui-components/components/Primitives/ViewSwitcher';
+import { useViewType } from '@osac/ui-components/hooks/use-view-type';
+import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
 
+import DiskImageCard from './DiskImageCard';
 import DiskImageTable from './DiskImageTable';
 import { diskImageFieldIds } from './fieldIds';
 import { useListResource } from '../../api/use-resource';
-import { buildDiskImageListFilter, useDiskImages } from '../../api/v1/disk-image';
+import { diskImageListRequestFilter } from '../../api/v1/disk-image';
 import { SEARCH_PARAM, useArrayPageFilter, usePageFilter } from '../../hooks/use-page-filter';
-import { useTranslation } from '../../hooks/useTranslation';
 import ListPage from '../Page/ListPage';
 import ListPageBody from '../Page/ListPageBody';
-
-const ALL_OPTION_VALUE = '__all__';
-
-interface FilterOption<T extends string> {
-  value: T;
-  label: string;
-}
-
-interface SingleSelectFilterProps<T extends string> {
-  label: string;
-  allLabel: string;
-  options: FilterOption<T>[];
-  selected: T | undefined;
-  onChange: (value: T | undefined) => void;
-}
-
-const SingleSelectFilter = <T extends string>({
-  label,
-  allLabel,
-  options,
-  selected,
-  onChange,
-}: SingleSelectFilterProps<T>) => {
-  const [isOpen, setIsOpen] = useState(false);
-  const selectedLabel = options.find((option) => option.value === selected)?.label ?? allLabel;
-
-  return (
-    <Select
-      isOpen={isOpen}
-      onOpenChange={setIsOpen}
-      onSelect={(_event, value) => {
-        onChange(value === ALL_OPTION_VALUE ? undefined : (value as T));
-        setIsOpen(false);
-      }}
-      toggle={(toggleRef) => (
-        <MenuToggle ref={toggleRef} onClick={() => setIsOpen((open) => !open)} isExpanded={isOpen}>
-          {`${label}: ${selectedLabel}`}
-        </MenuToggle>
-      )}
-    >
-      <SelectList>
-        <SelectOption value={ALL_OPTION_VALUE} isSelected={selected === undefined}>
-          {allLabel}
-        </SelectOption>
-        {options.map((option) => (
-          <SelectOption
-            key={option.value}
-            value={option.value}
-            isSelected={selected === option.value}
-          >
-            {option.label}
-          </SelectOption>
-        ))}
-      </SelectList>
-    </Select>
-  );
-};
-
-interface MultiSelectFilterProps<T extends string> {
-  label: string;
-  options: FilterOption<T>[];
-  selected: T[];
-  onToggle: (value: T) => void;
-}
-
-const MultiSelectFilter = <T extends string>({
-  label,
-  options,
-  selected,
-  onToggle,
-}: MultiSelectFilterProps<T>) => {
-  const [isOpen, setIsOpen] = useState(false);
-  const toggleLabel = selected.length ? `${label} (${selected.length})` : label;
-
-  return (
-    <Select
-      role="menu"
-      isOpen={isOpen}
-      onOpenChange={setIsOpen}
-      onSelect={(_event, value) => {
-        if (value === undefined) {
-          return;
-        }
-        onToggle(value as T);
-      }}
-      toggle={(toggleRef) => (
-        <MenuToggle ref={toggleRef} onClick={() => setIsOpen((open) => !open)} isExpanded={isOpen}>
-          {toggleLabel}
-        </MenuToggle>
-      )}
-    >
-      <SelectList>
-        {options.map((option) => (
-          <SelectOption
-            key={option.value}
-            value={option.value}
-            hasCheckbox
-            isSelected={selected.includes(option.value)}
-          >
-            {option.label}
-          </SelectOption>
-        ))}
-      </SelectList>
-    </Select>
-  );
-};
 
 type GuestOsFamilyFilterValue = 'linux' | 'windows';
 const GUEST_OS_FAMILY_PARAM = 'guestOsFamily';
@@ -165,17 +72,17 @@ const isScopeFilterValue = (value: string): value is ScopeFilterValue =>
   value === 'global' || value === 'tenant';
 
 const SHOW_OBSOLETE_PARAM = 'showObsolete';
+const DISK_IMAGES_VIEW_KEY = 'disk-images-view';
 
 const DiskImageListPage = () => {
   const { t } = useTranslation();
+  const [, setSearchParams] = useSearchParams();
 
   const [search, setSearch] = usePageFilter(SEARCH_PARAM);
   const [guestOsFamilyParam, setGuestOsFamilyParam] = usePageFilter(GUEST_OS_FAMILY_PARAM);
-  const [architectureFilter, toggleArchitectureFilter] = useArrayPageFilter(
-    ARCHITECTURE_PARAM,
-    isArchitectureFilterValue,
-  );
-  const [lifecycleFilter, toggleLifecycleFilter] = useArrayPageFilter(
+  const [architectureFilter, toggleArchitectureFilter, clearArchitectureFilter] =
+    useArrayPageFilter(ARCHITECTURE_PARAM, isArchitectureFilterValue);
+  const [lifecycleFilter, toggleLifecycleFilter, clearLifecycleFilter] = useArrayPageFilter(
     LIFECYCLE_PARAM,
     isLifecycleFilterValue,
   );
@@ -189,8 +96,10 @@ const DiskImageListPage = () => {
   const lifecycle = lifecycleFilter.map((value) => LIFECYCLE_FILTER_TO_ENUM[value]);
   const scope = isScopeFilterValue(scopeParam) ? scopeParam : undefined;
   const showObsolete = showObsoleteParam === 'true';
+  const [viewType] = useViewType(DISK_IMAGES_VIEW_KEY);
+  const [searchResetKey, setSearchResetKey] = useState(0);
 
-  const filter = buildDiskImageListFilter({
+  const filter = diskImageListRequestFilter({
     search,
     guestOsFamily,
     architecture,
@@ -199,10 +108,17 @@ const DiskImageListPage = () => {
     scope,
   });
 
-  const { data: diskImages = [], isLoading, error } = useDiskImages({ filter });
+  const {
+    data,
+    isLoading: diskImageLoading,
+    isPlaceholderData,
+    error,
+  } = useListResource(DiskImages, { filter });
+  const diskImages = data?.items ?? [];
+  const isLoading = diskImageLoading || isPlaceholderData;
+
   const { data: tenantsResponse } = useListResource(Tenants);
   const tenants = tenantsResponse?.items ?? [];
-
   const guestOsFamilyOptions: FilterOption<GuestOsFamilyFilterValue>[] = [
     { value: 'linux', label: t('Linux') },
     { value: 'windows', label: t('Windows') },
@@ -221,6 +137,43 @@ const DiskImageListPage = () => {
     { value: 'tenant', label: t('Tenant') },
   ];
 
+  const clearAllFilters = () => {
+    setSearchResetKey((key) => key + 1);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete(SEARCH_PARAM);
+        next.delete(GUEST_OS_FAMILY_PARAM);
+        next.delete(ARCHITECTURE_PARAM);
+        next.delete(LIFECYCLE_PARAM);
+        next.delete(SCOPE_PARAM);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const isFiltered = Boolean(
+    search ||
+    guestOsFamilyParam ||
+    architectureFilter.length ||
+    lifecycleFilter.length ||
+    scopeParam,
+  );
+  const showEmptyState = !isLoading && !error && diskImages.length === 0;
+
+  const emptyState = !isFiltered ? (
+    <EmptyState titleText={t('No disk images found')} headingLevel="h2">
+      <EmptyStateBody>{t('No disk images are available yet.')}</EmptyStateBody>
+    </EmptyState>
+  ) : (
+    <EmptyState titleText={t('No disk images match your filters')} headingLevel="h2">
+      <EmptyStateBody>
+        {t('Try a different guest OS family, architecture, lifecycle, scope, or search term.')}
+      </EmptyStateBody>
+    </EmptyState>
+  );
+
   return (
     <ListPage
       title={t('Disk images')}
@@ -232,68 +185,95 @@ const DiskImageListPage = () => {
         </CreateButton>
       }
     >
-      <ListPageBody isLoading={isLoading} error={error}>
-        <Toolbar>
-          <ToolbarContent>
-            <ToolbarGroup>
-              <ToolbarItem>
-                <SearchInput
-                  placeholder={t('Search disk images by name…')}
-                  value={search}
-                  onChange={(_event, value) => setSearch(value)}
-                  onClear={() => setSearch('')}
-                  aria-label={t('Search disk images')}
-                />
-              </ToolbarItem>
-              <ToolbarItem>
-                <SingleSelectFilter
-                  label={t('Guest OS family')}
-                  allLabel={t('All guest OS families')}
-                  options={guestOsFamilyOptions}
-                  selected={
-                    isGuestOsFamilyFilterValue(guestOsFamilyParam) ? guestOsFamilyParam : undefined
-                  }
-                  onChange={(value) => setGuestOsFamilyParam(value ?? '')}
-                />
-              </ToolbarItem>
-              <ToolbarItem>
-                <MultiSelectFilter
-                  label={t('Architecture')}
-                  options={architectureOptions}
-                  selected={architectureFilter}
-                  onToggle={toggleArchitectureFilter}
-                />
-              </ToolbarItem>
-              <ToolbarItem>
-                <MultiSelectFilter
-                  label={t('Lifecycle')}
-                  options={lifecycleOptions}
-                  selected={lifecycleFilter}
-                  onToggle={toggleLifecycleFilter}
-                />
-              </ToolbarItem>
-              <ToolbarItem>
-                <SingleSelectFilter
-                  label={t('Scope')}
-                  allLabel={t('All scopes')}
-                  options={scopeOptions}
-                  selected={scope}
-                  onChange={(value) => setScopeParam(value ?? '')}
-                />
-              </ToolbarItem>
-              <ToolbarItem>
-                <Checkbox
-                  id={diskImageFieldIds.showObsolete}
-                  label={t('Show obsolete')}
-                  isChecked={showObsolete}
-                  onChange={(_event, checked) => setShowObsoleteParam(checked ? 'true' : '')}
-                />
-              </ToolbarItem>
-            </ToolbarGroup>
-          </ToolbarContent>
-        </Toolbar>
-        <DiskImageTable diskImages={diskImages} tenants={tenants} />
-      </ListPageBody>
+      <Stack hasGutter>
+        <StackItem>
+          <ListPageToolbar clearAllFilters={clearAllFilters}>
+            <ToolbarContent>
+              <ToolbarToggleGroup toggleIcon={<RhUiFilterFillIcon />} breakpoint="xl">
+                <ToolbarGroup variant="filter-group">
+                  <SingleSelectFilter
+                    label={t('Guest OS family')}
+                    options={guestOsFamilyOptions}
+                    selected={
+                      isGuestOsFamilyFilterValue(guestOsFamilyParam)
+                        ? guestOsFamilyParam
+                        : undefined
+                    }
+                    onSelect={(value) => setGuestOsFamilyParam(value)}
+                    onClear={() => setGuestOsFamilyParam('')}
+                  />
+                  <MultiSelectFilter
+                    label={t('Architecture')}
+                    options={architectureOptions}
+                    selected={architectureFilter}
+                    onToggle={toggleArchitectureFilter}
+                    onClear={clearArchitectureFilter}
+                  />
+                  <MultiSelectFilter
+                    label={t('Lifecycle')}
+                    options={lifecycleOptions}
+                    selected={lifecycleFilter}
+                    onToggle={toggleLifecycleFilter}
+                    onClear={clearLifecycleFilter}
+                  />
+                  <SingleSelectFilter
+                    label={t('Scope')}
+                    options={scopeOptions}
+                    selected={scope}
+                    onSelect={(value) => setScopeParam(value)}
+                    onClear={() => setScopeParam('')}
+                  />
+                </ToolbarGroup>
+              </ToolbarToggleGroup>
+              <ToolbarGroup>
+                <ToolbarFilter
+                  categoryName={t('Search')}
+                  labels={search ? [search] : undefined}
+                  deleteLabel={() => setSearch('')}
+                >
+                  <DebounceSearchInput
+                    placeholder={t('Search disk images by name…')}
+                    value={search}
+                    onChange={(value) => setSearch(value)}
+                    aria-label={t('Search disk images')}
+                    resetKey={searchResetKey}
+                  />
+                </ToolbarFilter>
+                <ToolbarItem>
+                  <Checkbox
+                    id={diskImageFieldIds.showObsolete}
+                    label={t('Show obsolete')}
+                    isChecked={showObsolete}
+                    onChange={(_event, checked) => setShowObsoleteParam(checked ? 'true' : '')}
+                  />
+                </ToolbarItem>
+              </ToolbarGroup>
+              <ToolbarGroup align={{ default: 'alignEnd' }}>
+                <ToolbarItem>
+                  <ViewSwitcher pageKey={DISK_IMAGES_VIEW_KEY} />
+                </ToolbarItem>
+              </ToolbarGroup>
+            </ToolbarContent>
+          </ListPageToolbar>
+        </StackItem>
+        <StackItem>
+          <ListPageBody isLoading={isLoading} error={error}>
+            {showEmptyState ? (
+              emptyState
+            ) : viewType === 'cards' ? (
+              <Gallery hasGutter minWidths={{ default: '300px' }} maxWidths={{ default: '1fr' }}>
+                {diskImages.map((diskImage) => (
+                  <GalleryItem key={diskImage.id}>
+                    <DiskImageCard diskImage={diskImage} tenants={tenants} />
+                  </GalleryItem>
+                ))}
+              </Gallery>
+            ) : (
+              <DiskImageTable diskImages={diskImages} tenants={tenants} />
+            )}
+          </ListPageBody>
+        </StackItem>
+      </Stack>
     </ListPage>
   );
 };

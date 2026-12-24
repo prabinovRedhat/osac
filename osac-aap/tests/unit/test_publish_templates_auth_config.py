@@ -90,7 +90,7 @@ def _render_config_as_code_secret(*set_strings):
     )
 
 
-def test_config_as_code_secret_takes_caas_netris_settings_from_network_fulfillment():
+def test_config_as_code_secret_takes_only_the_netris_ca_name_from_network_fulfillment():
     prefix = "instanceGroups.networkFulfillment.config"
     result = _render_config_as_code_secret(
         f"{prefix}.NETRIS_CONTROLLER_URL=https://netris.example.com",
@@ -101,9 +101,9 @@ def test_config_as_code_secret_takes_caas_netris_settings_from_network_fulfillme
     assert result.returncode == 0, result.stderr
     data = yaml.safe_load(result.stdout)["stringData"]
 
-    assert data["NETRIS_CONTROLLER_URL"] == "https://netris.example.com"
-    assert data["NETRIS_VALIDATE_CERTS"] == "false"
     assert data["NETRIS_CA_CONFIGMAP"] == "customer.netris-ca"
+    assert "NETRIS_CONTROLLER_URL" not in data
+    assert "NETRIS_VALIDATE_CERTS" not in data
     assert "NETRIS_USERNAME" not in data
 
 
@@ -148,6 +148,40 @@ def _render_aap_chart(*set_strings):
     )
 
 
+def test_aap_hooks_wait_for_the_controller_route_through_the_gateway() -> None:
+    chart = Path(__file__).resolve().parents[2] / "charts/aap"
+    result = subprocess.run(
+        [
+            "helm", "template", "aap-test", str(chart),
+            "--set", "bootstrap.enabled=true,apiToken.create=true,aap.instance.name=example-aap",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    jobs = {
+        doc["metadata"]["name"]: doc
+        for doc in yaml.safe_load_all(result.stdout)
+        if doc and doc["kind"] == "Job"
+    }
+    readiness_checks = [
+        next(
+            init for init in job["spec"]["template"]["spec"]["initContainers"]
+            if init["name"] == "wait-for-aap"
+        )
+        for name, job in jobs.items()
+        if name.endswith(("-bootstrap", "-create-token"))
+    ]
+    assert len(readiness_checks) == 2
+    for init in readiness_checks:
+        env = {item["name"]: item.get("value") for item in init["env"]}
+        assert env["AAP_GATEWAY_HOSTNAME"] == "example-aap"
+        script = init["command"][-1]
+        assert "http://${AAP_GATEWAY_HOSTNAME}/api/controller/v2/ping/" in script
+        assert "http://${AAP_GATEWAY_HOSTNAME}/api/gateway/v1/tokens/" in script
+
+
 @pytest.mark.parametrize("value", ["", "flase", "no", "yes", "0", " true"])
 def test_config_as_code_secret_rejects_a_non_boolean_netris_validate_certs(value):
     result = _render_aap_chart(f"instanceGroups.networkFulfillment.config.NETRIS_VALIDATE_CERTS={value}")
@@ -156,12 +190,12 @@ def test_config_as_code_secret_rejects_a_non_boolean_netris_validate_certs(value
     assert 'NETRIS_VALIDATE_CERTS must be "true" or "false"' in result.stderr
 
 
-@pytest.mark.parametrize("value,rendered", [("true", "true"), ("false", "false"), ("False", "false"), ("TRUE", "true")])
-def test_config_as_code_secret_accepts_a_boolean_netris_validate_certs(value, rendered):
+@pytest.mark.parametrize("value", ["true", "false", "False", "TRUE"])
+def test_config_as_code_secret_accepts_a_boolean_netris_validate_certs(value):
     result = _render_config_as_code_secret(f"instanceGroups.networkFulfillment.config.NETRIS_VALIDATE_CERTS={value}")
 
     assert result.returncode == 0, result.stderr
-    assert yaml.safe_load(result.stdout)["stringData"]["NETRIS_VALIDATE_CERTS"] == rendered
+    assert "NETRIS_VALIDATE_CERTS" not in yaml.safe_load(result.stdout)["stringData"]
 
 
 @pytest.mark.parametrize(
@@ -190,7 +224,6 @@ def test_config_as_code_secret_accepts_an_https_netris_controller_url(url):
     result = _render_config_as_code_secret(f"instanceGroups.networkFulfillment.config.NETRIS_CONTROLLER_URL={url}")
 
     assert result.returncode == 0, result.stderr
-    assert yaml.safe_load(result.stdout)["stringData"]["NETRIS_CONTROLLER_URL"] == url
 
 
 def test_config_as_code_secret_tracks_osac_service_account():
@@ -214,7 +247,6 @@ def test_config_as_code_secret_tracks_osac_service_account():
     secret = yaml.safe_load(result.stdout)
 
     assert secret["stringData"]["AAP_OSAC_SERVICE_ACCOUNT"] == "customer-aap-sa"
-
 
 
 def test_config_as_code_secret_tracks_its_own_name():

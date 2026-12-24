@@ -19,11 +19,13 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
 	"buf.build/go/protovalidate"
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcmetadata "google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
@@ -34,8 +36,10 @@ import (
 
 	"github.com/osac-project/osac/fulfillment-service/internal/auth"
 	"github.com/osac-project/osac/fulfillment-service/internal/collections"
+	"github.com/osac-project/osac/fulfillment-service/internal/database"
 	"github.com/osac-project/osac/fulfillment-service/internal/database/dao"
 	"github.com/osac-project/osac/fulfillment-service/internal/masks"
+	"github.com/osac-project/osac/fulfillment-service/internal/references"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
@@ -56,10 +60,45 @@ func isPublicAPIView(ctx context.Context) bool {
 	return isPublic
 }
 
-func restoreReservedMetadataForPublicAPIView(ctx context.Context, current, candidate proto.Message) {
-	if isPublicAPIView(ctx) {
-		restoreReservedMetadata(current, candidate)
+// restoreProtectedMetadataForPublicAPIView copies the reserved labels, annotations and finalizers of
+// the stored object into the candidate of a public request, which can't carry finalizers. Without
+// this a public update would clear them, and archive an object that is being deleted.
+func (s *GenericServer[O]) restoreProtectedMetadataForPublicAPIView(ctx context.Context, current, candidate O) {
+	if !isPublicAPIView(ctx) {
+		return
 	}
+	restoreReservedMetadata(current, candidate)
+
+	stored := slices.Clone(metadataFinalizers(s.getMetadata(current)))
+	candidateMetadata := s.getMetadata(candidate)
+	if candidateMetadata == nil {
+		if len(stored) == 0 {
+			return
+		}
+		candidateMetadata = candidate.ProtoReflect().Mutable(s.metadataField).Message().Interface().(metadataIface)
+	}
+	candidateMetadata.SetFinalizers(stored)
+}
+
+// metadataFinalizers returns the finalizers of the given metadata, or nil if there is no metadata.
+func metadataFinalizers(metadata metadataIface) []string {
+	if metadata == nil {
+		return nil
+	}
+	return metadata.GetFinalizers()
+}
+
+// metadataCreator returns the creator of metadata, or an empty string if metadata is absent.
+func metadataCreator(metadata metadataIface) string {
+	if metadata == nil {
+		return ""
+	}
+	return metadata.GetCreator()
+}
+
+// sameFinalizers compares two finalizer lists as sets, the way the DAO stores them.
+func sameFinalizers(a, b []string) bool {
+	return collections.NewSet(a...).Equal(collections.NewSet(b...))
 }
 
 // GenericServerBuilder contains the data and logic needed to create new generic servers.
@@ -78,30 +117,34 @@ type GenericServerBuilder[O dao.Object] struct {
 // GenericServer is a gRPC server that knows how to implement the List, Get, Create, Update and Delete operators for
 // any object that has identifier and metadata fields.
 type GenericServer[O dao.Object] struct {
-	logger           *slog.Logger
-	service          string
-	dao              *dao.GenericDAO[O]
-	attributionLogic auth.AttributionLogic
-	tenancyLogic     auth.TenancyLogic
-	allowedTenants   collections.Set[string]
-	template         proto.Message
-	metadataField    protoreflect.FieldDescriptor
-	listRequest      proto.Message
-	listResponse     proto.Message
-	getRequest       proto.Message
-	getResponse      proto.Message
-	createRequest    proto.Message
-	createResponse   proto.Message
-	updateRequest    proto.Message
-	updateResponse   proto.Message
-	deleteRequest    proto.Message
-	deleteResponse   proto.Message
-	signalRequest    proto.Message
-	signalResponse   proto.Message
-	pathCompiler     *masks.PathCompiler[O]
-	pathCache        map[string]*masks.Path[O]
-	pathCacheLock    *sync.Mutex
-	validator        protovalidate.Validator
+	logger            *slog.Logger
+	service           string
+	dao               *dao.GenericDAO[O]
+	attributionLogic  auth.AttributionLogic
+	tenancyLogic      auth.TenancyLogic
+	allowedTenants    collections.Set[string]
+	template          proto.Message
+	metadataField     protoreflect.FieldDescriptor
+	listRequest       proto.Message
+	listResponse      proto.Message
+	getRequest        proto.Message
+	getResponse       proto.Message
+	createRequest     proto.Message
+	createResponse    proto.Message
+	updateRequest     proto.Message
+	updateResponse    proto.Message
+	deleteRequest     proto.Message
+	deleteResponse    proto.Message
+	signalRequest     proto.Message
+	signalResponse    proto.Message
+	pathCompiler      *masks.PathCompiler[O]
+	pathCache         map[string]*masks.Path[O]
+	pathCacheLock     *sync.Mutex
+	validator         protovalidate.Validator
+	quota             *quotaEnforcer
+	filterDesc        protoreflect.MessageDescriptor
+	secretLookup      references.ReferenceLookupFunc
+	secretBatchLookup secretReferenceBatchLookupFunc
 }
 
 type objectIface interface {
@@ -124,6 +167,8 @@ type metadataIface interface {
 	GetProject() string
 	SetProject(string)
 	GetVersion() int32
+	GetFinalizers() []string
+	SetFinalizers([]string)
 }
 
 // NewGenericServer creates a builder that can then be used to configure and create a new generic server.
@@ -248,17 +293,40 @@ func (b *GenericServerBuilder[O]) Build() (result *GenericServer[O], err error) 
 		return
 	}
 
+	// Create the quota enforcer. It decides per kind whether a request is checked, so servers
+	// of kinds that use nothing carry it without ever running it. The installation's uncreated
+	// kinds come from the shared parts, so every server skips them with no wiring of its own:
+	quota, err := newQuotaEnforcer(b.logger, b.metricsRegisterer)
+	if err != nil {
+		err = fmt.Errorf("failed to create the quota enforcer: %w", err)
+		return
+	}
+	secretLookup, err := newSecretReferenceLookup(b.logger, b.tenancyLogic)
+	if err != nil {
+		err = fmt.Errorf("failed to create Secret reference lookup: %w", err)
+		return
+	}
+	secretBatchLookup, err := newSecretReferenceBatchLookup(b.tenancyLogic)
+	if err != nil {
+		err = fmt.Errorf("failed to create Secret reference batch lookup: %w", err)
+		return
+	}
+
 	// Create the object early so that we can use its methods as callbacks:
 	s := &GenericServer[O]{
-		logger:           b.logger,
-		service:          b.service,
-		attributionLogic: b.attributionLogic,
-		tenancyLogic:     b.tenancyLogic,
-		allowedTenants:   b.allowedTenants,
-		pathCompiler:     pathCompiler,
-		pathCache:        map[string]*masks.Path[O]{},
-		pathCacheLock:    &sync.Mutex{},
-		validator:        validator,
+		logger:            b.logger,
+		service:           b.service,
+		attributionLogic:  b.attributionLogic,
+		tenancyLogic:      b.tenancyLogic,
+		allowedTenants:    b.allowedTenants,
+		pathCompiler:      pathCompiler,
+		pathCache:         map[string]*masks.Path[O]{},
+		pathCacheLock:     &sync.Mutex{},
+		validator:         validator,
+		quota:             quota,
+		filterDesc:        b.filterDesc,
+		secretLookup:      secretLookup,
+		secretBatchLookup: secretBatchLookup,
 	}
 
 	// Create the DAO:
@@ -269,6 +337,7 @@ func (b *GenericServerBuilder[O]) Build() (result *GenericServer[O], err error) 
 	}
 	daoBuilder.SetFilterDesc(b.filterDesc)
 	daoBuilder.SetTenancyLogic(b.tenancyLogic)
+	daoBuilder.AddLocalVariable("actor", eventActorFromContext)
 	if b.metricsRegisterer != nil {
 		daoBuilder.SetMetricsRegisterer(b.metricsRegisterer)
 	}
@@ -277,6 +346,10 @@ func (b *GenericServerBuilder[O]) Build() (result *GenericServer[O], err error) 
 		err = fmt.Errorf("failed to create DAO: %w", err)
 		return
 	}
+
+	// The enforcer reads the stored objects of this kind through the DAO, so its reads apply
+	// the caller's visibility:
+	s.quota.objects = &quotaDAO[O]{objects: s.dao}
 
 	// Find the descriptor:
 	service, err := b.findService()
@@ -288,6 +361,9 @@ func (b *GenericServerBuilder[O]) Build() (result *GenericServer[O], err error) 
 	var object O
 	reflect := object.ProtoReflect()
 	s.template = reflect.New().Interface()
+	if s.filterDesc == nil {
+		s.filterDesc = reflect.Descriptor()
+	}
 
 	// Find the metadata field:
 	descriptor := reflect.Descriptor()
@@ -386,10 +462,19 @@ func (s *GenericServer[O]) List(ctx context.Context, request any, response any) 
 		GetFilter() string
 	}
 	requestMsg := request.(requestIface)
+	filter := requestMsg.GetFilter()
+	if isPublicAPIView(ctx) {
+		var err error
+		filter, err = s.redactProtectedSecretReferenceIDFilters(ctx, filter)
+		if err != nil {
+			s.logger.ErrorContext(ctx, "Failed to redact public Secret reference filter", slog.Any("error", err))
+			return grpcstatus.Error(grpccodes.Internal, "failed to list")
+		}
+	}
 
 	// List the objects:
 	listRequest := s.dao.List().
-		SetFilter(requestMsg.GetFilter()).
+		SetFilter(filter).
 		SetOffset(requestMsg.GetOffset())
 	if requestMsg.HasLimit() {
 		listRequest.SetLimit(requestMsg.GetLimit())
@@ -490,17 +575,38 @@ func (s *GenericServer[O]) CreateWithCandidatePreparation(
 	if err != nil {
 		return err
 	}
+	if isPublicAPIView(ctx) {
+		if err = s.validatePublicSecretReferences(ctx, nil, requestObject); err != nil {
+			return err
+		}
+	}
+
+	// Open the quota gate before the fill-in, so the tenant lock comes before every other row
+	// of the request:
+	gate, err := s.quota.GateCreate(ctx, requestObject)
+	if err != nil {
+		return err
+	}
 
 	var nilObject O
 	if prepareCandidate != nil {
 		preparedID := requestObject.GetId()
 		preparedMetadata := proto.Clone(s.getMetadata(requestObject)).(metadataIface)
-		if err = prepareCandidate(ctx, nilObject, requestObject); err != nil {
-			return err
+		err = prepareCandidate(ctx, nilObject, requestObject)
+		if err == nil {
+			err = s.validatePreparedCandidate(ctx, requestObject, preparedID, preparedMetadata)
 		}
-		if err = s.validatePreparedCandidate(ctx, requestObject, preparedID, preparedMetadata); err != nil {
-			return err
+		if err != nil {
+			// The callback may have written to the database, so roll back.
+			return failWithRollback(ctx, err)
 		}
+	}
+
+	// Close the gate after the fill-in, so the check sees the final candidate. The dry run
+	// returns before the write, not before the check, and a refusal rolls the fill-in's
+	// writes back with it:
+	if err = gate.CloseCreate(ctx, requestObject); err != nil {
+		return err
 	}
 
 	return s.createPrepared(ctx, requestObject, response)
@@ -566,6 +672,9 @@ func (s *GenericServer[O]) prepareForCreate(ctx context.Context, request any) (O
 	if requestMetadata == nil {
 		return nilObject, grpcstatus.Errorf(grpccodes.InvalidArgument, "metadata is required")
 	}
+	if err := validateMetadataDescriptionReadOnly(requestMetadata); err != nil {
+		return nilObject, err
+	}
 	if err := s.validateMetadata(ctx, requestMetadata); err != nil {
 		return nilObject, err
 	}
@@ -587,6 +696,9 @@ func (s *GenericServer[O]) prepareForCreate(ctx context.Context, request any) (O
 	}
 	if err = s.checkAllowedTenant(assignedTenant); err != nil {
 		return nilObject, err
+	}
+	if auth.HideSystemProjects(ctx) && auth.IsInReservedSystemProjectScope(assignedTenant, requestMetadata.GetProject()) {
+		return nilObject, grpcstatus.Error(grpccodes.PermissionDenied, "project is unavailable")
 	}
 
 	return requestObject, nil
@@ -626,11 +738,69 @@ func (s *GenericServer[O]) validatePreparedCandidate(
 	return nil
 }
 
+func validateMetadataDescriptionReadOnly(metadata metadataIface) error {
+	if metadata == nil {
+		return nil
+	}
+	return validatePublicMetadataDescription(metadata.ProtoReflect())
+}
+
+func restoreMetadataDescription(current, candidate proto.Message) {
+	if current == nil || candidate == nil {
+		return
+	}
+	currentReflect := current.ProtoReflect()
+	candidateReflect := candidate.ProtoReflect()
+	currentMetadataField := currentReflect.Descriptor().Fields().ByName("metadata")
+	candidateMetadataField := candidateReflect.Descriptor().Fields().ByName("metadata")
+	if currentMetadataField == nil || candidateMetadataField == nil || !currentReflect.Has(currentMetadataField) {
+		return
+	}
+	currentMetadata := currentReflect.Get(currentMetadataField).Message()
+	descriptionField := currentMetadata.Descriptor().Fields().ByName("description")
+	if descriptionField == nil {
+		return
+	}
+	hasDescription := currentMetadata.Has(descriptionField)
+	var candidateMetadata protoreflect.Message
+	if candidateReflect.Has(candidateMetadataField) {
+		candidateMetadata = candidateReflect.Get(candidateMetadataField).Message()
+	} else if hasDescription {
+		candidateMetadata = candidateReflect.Mutable(candidateMetadataField).Message()
+	} else {
+		return
+	}
+	candidateDescriptionField := candidateMetadata.Descriptor().Fields().ByName("description")
+	if candidateDescriptionField == nil {
+		return
+	}
+	if hasDescription {
+		candidateMetadata.Set(candidateDescriptionField, currentMetadata.Get(descriptionField))
+	} else {
+		candidateMetadata.Clear(candidateDescriptionField)
+	}
+}
+
 // DryRunHTTPHeader is the HTTP header name REST clients use to request dry-run mode.
 // The REST gateway forwards it as gRPC metadata with key DryRunMetadataKey.
 const DryRunHTTPHeader = "X-Dry-Run"
 
 const DryRunMetadataKey = "x-dry-run"
+
+// validateNoDescriptionInMask rejects update masks that select the
+// server-managed document reference.
+func validateNoDescriptionInMask(mask *fieldmaskpb.FieldMask) error {
+	for _, path := range mask.GetPaths() {
+		if normalizeFieldMaskPath(path) == "metadata.description" {
+			return grpcstatus.Errorf(
+				grpccodes.InvalidArgument,
+				"update mask path '%s' is not allowed: metadata.description is read-only and cannot be modified by users",
+				path,
+			)
+		}
+	}
+	return nil
+}
 
 // validateNoStatusInMask checks that the update mask does not contain status paths.
 // Status fields are OUTPUT_ONLY and controller-managed, so public API requests
@@ -677,14 +847,22 @@ func (s *GenericServer[O]) applyMaskAndRestoreProtectedFields(
 	requestMask *fieldmaskpb.FieldMask,
 ) (O, error) {
 	var tmpObject O
+	// Private updates cannot select creator, even when the value is unchanged. Parent metadata
+	// masks are also used for finalizer updates, so reject those only when they change creator.
 
 	if requestMask != nil {
-		// Reject public API requests that attempt to modify status fields via update mask.
+		if err := validateNoDescriptionInMask(requestMask); err != nil {
+			return tmpObject, err
+		}
 		if isPublicAPIView(ctx) {
 			if err := validateNoStatusInMask(requestMask); err != nil {
 				return tmpObject, err
 			}
 		}
+	} else if err := validateMetadataDescriptionReadOnly(s.getMetadata(requestObject)); err != nil {
+		return tmpObject, err
+	}
+	if requestMask != nil {
 
 		// Keep the stored object unchanged for comparison and detach any values copied from the request.
 		tmpObject = proto.Clone(currentObject).(O)
@@ -704,9 +882,24 @@ func (s *GenericServer[O]) applyMaskAndRestoreProtectedFields(
 	} else {
 		tmpObject = proto.Clone(requestObject).(O)
 	}
+	if !isPublicAPIView(ctx) && requestMask != nil && len(requestMask.GetPaths()) > 0 &&
+		updateIncludesField(requestMask, "metadata.creator") {
+		creatorSelectedDirectly := false
+		for _, path := range requestMask.GetPaths() {
+			if normalizeFieldMaskPath(path) == "metadata.creator" {
+				creatorSelectedDirectly = true
+				break
+			}
+		}
+		if creatorSelectedDirectly ||
+			metadataCreator(s.getMetadata(tmpObject)) != metadataCreator(s.getMetadata(currentObject)) {
+			return tmpObject, grpcstatus.Errorf(grpccodes.InvalidArgument, "field 'metadata.creator' is immutable")
+		}
+	}
 
 	// Restore protected fields based on API type
-	restoreReservedMetadataForPublicAPIView(ctx, currentObject, tmpObject)
+	s.restoreProtectedMetadataForPublicAPIView(ctx, currentObject, tmpObject)
+	restoreMetadataDescription(currentObject, tmpObject)
 
 	// Restore controller-managed status from the stored object. Status fields are OUTPUT_ONLY
 	// and should never be modified by user input. This provides defense-in-depth protection.
@@ -736,6 +929,67 @@ func (s *GenericServer[O]) UpdateWithCandidatePreparation(
 	return s.updateWithCandidatePreparation(ctx, request, response, prepareCandidate, false)
 }
 
+// checkFinalizerChange returns Aborted when the merged object, which is what will be written, has
+// different finalizers than the stored one and the request doesn't carry the stored version,
+// whatever the lock flag. A request without metadata has nowhere to carry a version, so it can
+// never make such a change and is rejected as InvalidArgument instead of as a conflict to retry.
+func (s *GenericServer[O]) checkFinalizerChange(requestObject, currentObject, mergedObject O) error {
+	currentMetadata := s.getMetadata(currentObject)
+	if sameFinalizers(metadataFinalizers(s.getMetadata(mergedObject)), metadataFinalizers(currentMetadata)) {
+		return nil
+	}
+	requestId := requestObject.GetId()
+	currentVersion := currentMetadata.GetVersion()
+	requestMetadata := s.getMetadata(requestObject)
+	if requestMetadata == nil {
+		return grpcstatus.Errorf(
+			grpccodes.InvalidArgument,
+			"finalizers of object with identifier '%s' can only be changed from the current version, "+
+				"but the request has no metadata to carry it",
+			requestId,
+		)
+	}
+	if requestMetadata.GetVersion() != currentVersion {
+		return grpcstatus.Errorf(
+			grpccodes.Aborted,
+			"object with identifier '%s' has been modified: finalizers can only be changed from the "+
+				"current version, requested version is %d but current version is %d",
+			requestId, requestMetadata.GetVersion(), currentVersion,
+		)
+	}
+	return nil
+}
+
+// logFinalizerChange logs a finalizer change, with the gRPC method that made it, once the
+// transaction commits.
+func (s *GenericServer[O]) logFinalizerChange(ctx context.Context, id string, currentObject, writtenObject O) {
+	currentMetadata := s.getMetadata(currentObject)
+	before := slices.Clone(metadataFinalizers(currentMetadata))
+	after := slices.Clone(metadataFinalizers(s.getMetadata(writtenObject)))
+	if sameFinalizers(before, after) {
+		return
+	}
+	logger := s.logger
+	fields := []any{
+		slog.String("service", s.service),
+		slog.String("id", id),
+		slog.Any("from", before),
+		slog.Any("to", after),
+		slog.Int("version", int(currentMetadata.GetVersion())),
+	}
+	if method, ok := grpc.Method(ctx); ok {
+		fields = append(fields, slog.String("method", method))
+	}
+	log := func() {
+		logger.InfoContext(ctx, "Updated finalizers", fields...)
+	}
+	tx, err := database.TxFromContext(ctx)
+	if err != nil {
+		return
+	}
+	tx.OnCommit(log)
+}
+
 func (s *GenericServer[O]) updateWithCandidatePreparation(
 	ctx context.Context,
 	request any,
@@ -759,11 +1013,18 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 		return grpcstatus.Errorf(grpccodes.Internal, "object identifier is mandatory")
 	}
 
+	// Open the quota gate first. It reads the tenant of the stored object the way the caller
+	// can see it, and locks that tenant before the update takes any other row:
+	gate, err := s.quota.GateUpdate(ctx, requestObject, requestMsg.GetUpdateMask())
+	if err != nil {
+		return err
+	}
+
 	// Fetch the current representation of the object:
 	getResponse, err := s.dao.Get().
 		SetId(requestId).
 		SetLock(true).
-		Do(ctx)
+		Do(auth.ContextForMutationTarget(ctx))
 	if err != nil {
 		var notFoundErr *dao.ErrNotFound
 		if errors.As(err, &notFoundErr) {
@@ -824,6 +1085,17 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 	if err != nil {
 		return err
 	}
+	if isPublicAPIView(ctx) {
+		ctx = trackPublicSecretReferenceInputs(ctx, requestObject, requestMsg.GetUpdateMask())
+		if err = s.validatePublicSecretReferences(ctx, currentObject, tmpObject); err != nil {
+			return err
+		}
+	}
+
+	// Finalizer changes always need the current version, lock or not:
+	if err = s.checkFinalizerChange(requestObject, currentObject, tmpObject); err != nil {
+		return err
+	}
 
 	if !prepareBeforeValidation {
 		// Validate the merged object using protovalidate.
@@ -864,15 +1136,18 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 	}
 
 	if prepareCandidate != nil {
-		preparedID := tmpObject.GetId()
-		preparedMetadata := proto.Clone(s.getMetadata(tmpObject)).(metadataIface)
-		if err = prepareCandidate(ctx, proto.Clone(currentObject).(O), tmpObject); err != nil {
-			return err
+		err = s.prepareUpdateCandidate(ctx, currentObject, tmpObject, prepareCandidate)
+		if err != nil {
+			// The callback may have written to the database, so roll back.
+			return failWithRollback(ctx, err)
 		}
-		restoreReservedMetadataForPublicAPIView(ctx, currentObject, tmpObject)
-		if err = s.validatePreparedCandidate(ctx, tmpObject, preparedID, preparedMetadata); err != nil {
-			return err
-		}
+	}
+
+	// Close the gate after the fill-in, so the check sees the final candidate. An update adds
+	// the difference between the new and the old version of the resource, and a refusal rolls
+	// the fill-in's writes back with it:
+	if err = gate.CloseUpdate(ctx, currentObject, tmpObject); err != nil {
+		return err
 	}
 
 	// Save the object only if there is any actual difference:
@@ -884,6 +1159,7 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 		if err != nil {
 			return s.translateUpdateError(ctx, requestId, err)
 		}
+		s.logFinalizerChange(ctx, requestId, currentObject, updateResponse.GetObject())
 		responseObject = updateResponse.GetObject()
 	} else {
 		responseObject = tmpObject
@@ -900,6 +1176,46 @@ func (s *GenericServer[O]) updateWithCandidatePreparation(
 	return nil
 }
 
+// prepareUpdateCandidate runs the candidate preparation callback on the merged object, restores the
+// metadata that API callers cannot change, and validates the result. The callback must not
+// change finalizers, because they have already been checked.
+func (s *GenericServer[O]) prepareUpdateCandidate(
+	ctx context.Context,
+	currentObject O,
+	tmpObject O,
+	prepareCandidate PrepareCandidateFunc[O],
+) error {
+	objectId := tmpObject.GetId()
+	preparedMetadata := proto.Clone(s.getMetadata(tmpObject)).(metadataIface)
+	if err := prepareCandidate(ctx, proto.Clone(currentObject).(O), tmpObject); err != nil {
+		return err
+	}
+	s.restoreProtectedMetadataForPublicAPIView(ctx, currentObject, tmpObject)
+	if s.getMetadata(tmpObject) == nil {
+		return grpcstatus.Errorf(grpccodes.InvalidArgument, "metadata is required")
+	}
+	restoreMetadataDescription(currentObject, tmpObject)
+	if err := s.validatePreparedCandidate(ctx, tmpObject, objectId, preparedMetadata); err != nil {
+		return err
+	}
+	if !sameFinalizers(
+		metadataFinalizers(s.getMetadata(tmpObject)),
+		preparedMetadata.GetFinalizers(),
+	) {
+		s.logger.ErrorContext(
+			ctx,
+			"Candidate preparation changed finalizers",
+			slog.String("id", objectId),
+		)
+		return grpcstatus.Errorf(
+			grpccodes.Internal,
+			"candidate preparation cannot change finalizers of object with identifier '%s'",
+			objectId,
+		)
+	}
+	return nil
+}
+
 // UpdateWithValidation adapts the networking resource validators to the generic
 // candidate-preparation update path. It preserves the validator's candidate-first
 // argument order while keeping the stored object read and field-mask merge single-pass.
@@ -913,6 +1229,16 @@ func (s *GenericServer[O]) UpdateWithValidation(
 		func(ctx context.Context, current, candidate O) error {
 			return validate(ctx, candidate, current)
 		}, true)
+}
+
+// failWithRollback returns the failure and marks the request's transaction to roll back with
+// it. Reporting the error makes the transaction's End roll back instead of commit, so whatever
+// a fill-in wrote before the failure doesn't survive the request.
+func failWithRollback(ctx context.Context, err error) error {
+	if tx, txErr := database.TxFromContext(ctx); txErr == nil {
+		tx.ReportError(&err)
+	}
+	return err
 }
 
 func (s *GenericServer[O]) translateUpdateError(ctx context.Context, requestId string, err error) error {
@@ -947,22 +1273,10 @@ func (s *GenericServer[O]) compilePath(path string) (result *masks.Path[O], err 
 }
 
 func (s *GenericServer[O]) Delete(ctx context.Context, request any, response any) error {
-	// Extract object identifier from the request:
-	type requestIface interface {
-		GetId() string
-	}
-	requestMsg := request.(requestIface)
-	requestId := requestMsg.GetId()
-	if requestId == "" {
-		return grpcstatus.Errorf(grpccodes.Internal, "object identifier is mandatory")
-	}
-
 	// Delete the object:
-	_, err := s.dao.Delete().
-		SetId(requestId).
-		Do(ctx)
+	_, err := s.deleteObject(ctx, request)
 	if err != nil {
-		return ConvertDAOErrorToGRPC(err, "delete", requestId)
+		return err
 	}
 
 	// Create the response message:
@@ -970,6 +1284,34 @@ func (s *GenericServer[O]) Delete(ctx context.Context, request any, response any
 	s.setPointer(response, responseMsg)
 
 	return nil
+}
+
+// deleteObject deletes the object and returns it as it was when the deletion
+// was requested. Objects with pending finalizers are returned with their
+// deletion timestamp set and remain visible until the finalizers clear; the
+// object is archived and removed otherwise.
+func (s *GenericServer[O]) deleteObject(ctx context.Context, request any) (object O, err error) {
+	// Extract object identifier from the request:
+	type requestIface interface {
+		GetId() string
+	}
+	requestMsg := request.(requestIface)
+	requestId := requestMsg.GetId()
+	if requestId == "" {
+		err = grpcstatus.Errorf(grpccodes.Internal, "object identifier is mandatory")
+		return
+	}
+
+	// Delete the object:
+	daoResponse, err := s.dao.Delete().
+		SetId(requestId).
+		Do(ctx)
+	if err != nil {
+		err = ConvertDAOErrorToGRPC(err, "delete", requestId)
+		return
+	}
+	object = daoResponse.GetObject()
+	return
 }
 
 func (s *GenericServer[O]) Signal(ctx context.Context, request any, response any) error {
@@ -1356,6 +1698,14 @@ func (s *GenericServer[O]) equivalentMetadata(x, y protoreflect.Message) bool {
 		field := fields.Get(i)
 		name := field.Name()
 		if name == "creation_timestamp" || name == "deletion_timestamp" || name == "version" {
+			continue
+		}
+		xPresent := x.Has(field)
+		yPresent := y.Has(field)
+		if xPresent != yPresent {
+			return false
+		}
+		if !xPresent && !yPresent {
 			continue
 		}
 		xv := x.Get(field)

@@ -14,6 +14,10 @@ global:
     excludedIpv4Cidrs: []          # provider infrastructure ranges
     fabricManager: acme_fabric     # required: the Fabric Manager registration name
     k8sManager: cudn_evpn          # "" or cudn_evpn; required with VMaaS
+    # AgentlessNet only: set with fabricManager: agentless_net and required
+    # with provisioning. The installer rejects it under any other manager.
+    # agentlessNet:
+    #   transitPoolCidr: 100.64.0.0/16
     networkClass:
       defaults:
         virtualNetworkIPv4CIDR: 10.200.0.0/16
@@ -44,12 +48,41 @@ aap:
 - `fabricManager`: the `name` in the provider's Fabric Manager registration.
   There is no default. With `netris`, the installer chart renders the
   registration `osac-network-fabric-manager-netris`, which declares
-  `eastWestEthernet` and `security_group_icmp`.
+  `eastWestEthernet`, `security_group_icmp`, and `security_group_physical_noop`.
+- `kubernetesOnly`: settings for a Kubernetes-only installation, an empty
+  `fabricManager` with `k8sManager: k8s_only`. It is not available yet:
+  standalone manager resolution (OSAC-7848) and standalone provisioning
+  (OSAC-7849) are pending, and the chart rejects the section. A Kubernetes-only
+  ExternalIP is a MetalLB Service, so the installation-wide inbound surface is
+  `externalIPProtocolPorts`, one Service per protocol, with one to 64 distinct
+  TCP or UDP pairs on ports 1-65535. A Netris ExternalIP is instead an address
+  mapping that forwards every port its SecurityGroups allow, so the list does
+  not apply to a Fabric-backed installation, which carries no list at all.
 - `k8sManager`: the OSAC Kubernetes Manager. With `cudn_evpn`, the installer
   chart renders its registration `osac-network-k8s-manager-cudn-evpn`.
   `cudn_evpn` declares no capability, so with provider networking enabled
   SecurityGroups reject `PROTOCOL_ICMP`; use `PROTOCOL_ALL`, which includes
   ICMP.
+- `agentlessNet.transitPoolCidr`: AgentlessNet only, and required when
+  `fabricManager` is `agentless_net` and `provisioningEnabled` is `true`. Each
+  VirtualNetwork's `/31` transit link is allocated from this provider-owned
+  pool instead of the tenant CIDR, so tenant Subnets cannot collide with it.
+  It must be `/19` or shorter, because the provider VLAN range is 1-4094 and
+  every VLAN can hold one Subnet owned by a VirtualNetwork with its own
+  transit link. It may not overlap `networkClass.defaults.virtualNetworkIPv4CIDR`
+  or `excludedIpv4Cidrs`, and it is added to the exclusions Fulfillment
+  enforces. The installer rejects the value for any other Fabric Manager and
+  rejects a raw `AGENTLESS_NET_TRANSIT_POOL` entry in
+  `aap.instanceGroups.networkFulfillment`. It cannot change while
+  VirtualNetworks exist. The pool is a provider-wide resource shared by every
+  tenant: each VirtualNetwork holds one `/31` from creation, including a
+  VirtualNetwork without any Subnet, so a tenant that creates many
+  VirtualNetworks can exhaust the pool for the whole installation. Exhaustion
+  is reported as a provider-wide `transit_pool_exhausted` failure rather than
+  a per-tenant one; per-tenant VirtualNetwork quotas are separate work. The
+  pool prefix also appears in the tenant-facing "overlaps the excluded range"
+  error, because telling a tenant which range is reserved is part of the
+  validation contract; it is not treated as a secret.
 - `networkClass.defaults` and `networkClass.eastWestCapabilities` become the
   NetworkClass and cannot change after installation. Rules use SecurityGroup
   rule fields: TCP and UDP rules need `portFrom` and `portTo`; ICMP and ALL
@@ -124,71 +157,104 @@ shared `ca-bundle` ConfigMap explicitly.
 
 The installer chart renders the registration ConfigMaps of the OSAC-shipped
 managers: `osac-network-k8s-manager-cudn-evpn` for `k8sManager: cudn_evpn` and
-`osac-network-fabric-manager-netris` for `fabricManager: netris`. Registrations
-and implementations of any other manager are owned by the corresponding manager
-teams; the installer does not ship them. When `provisioningEnabled` is `true`,
+`osac-network-fabric-manager-netris` for `fabricManager: netris`. They are
+immutable, so an upgrade that changes their `data` requires deleting the
+ConfigMap first; the upgrade recreates it. Registrations and implementations of
+any other manager are owned by the corresponding manager teams; the installer
+does not ship them. When `provisioningEnabled` is `true`,
 install those registrations and the provider configuration using the manager's
 documented procedure. With provider networking disabled, the operator does not
 require manager registrations for networking resources to become READY.
 
-## CaaS on Netris
+## Shared CaaS endpoint lifecycle
 
-CaaS can run the Netris CaaS steps (`NETWORK_CLASS=netris`) in the
-`cluster-fulfillment` jobs. These jobs are not networking jobs: they read the
-`cluster-fulfillment-ig` ConfigMap and Secret, not `network-fulfillment-ig`.
-The installation-owned Netris connection settings are given once, with the
-Netris settings in `aap.instanceGroups.networkFulfillment.config`, and the
-installer passes them to AAP config-as-code. Config-as-code sets them as fixed
-environment variables of the cluster-fulfillment container group, which runs
-with the `netris.controller.protected_linear` strategy so that launch-time
-`extra_vars` cannot override them:
+The standard `ocp_small` template leaves its external-access task as a no-op.
+The `ocp_4_20_ai_maas` wrapper delegates cluster creation and deletion to
+`ocp_small`, so it uses this same endpoint lifecycle; MaaS configuration
+remains in its own post-install role. The ClusterOrder controller owns endpoint
+readiness and the shared networking resources. It discovers the API address
+from the HostedCluster's `kube-apiserver` Service and requests an automatic API
+ExternalIPAttachment for that VIP only after `ManagementPublicationReady=True`.
+For ingress, it reserves the guest ingress address through the Fabric Manager
+recorded on the Subnet, runs `configure_guest_ingress`, and waits for the guest
+`external-ingress` Service address to match the reservation. The controller
+then writes `IngressEndpoint` and requests the automatic ingress
+ExternalIPAttachment. It publishes DNS only after the endpoint addresses are
+usable. Deletion removes DNS, deletes the automatic ExternalIPAttachments and
+ExternalIPs, and waits for those resources to disappear. It then waits for
+provider deprovisioning, HostedCluster deletion, and recorded worker cleanup
+before releasing the ingress reservation.
+Reservation cleanup uses the Fabric Manager recorded with the original job, so
+deletion does not require the NetworkClass to remain present or Ready.
+Provider networking must remain enabled until deletion releases any recorded
+ingress reservation.
+The ingress reservation uses the generic Fabric Manager task contract; manager
+selection comes from the Subnet status, not an environment variable or a
+manager-specific external-access task.
 
-| Key under `networkFulfillment.config` | Cluster-fulfillment effect |
-|---|---|
-| `NETRIS_CONTROLLER_URL` | `NETRIS_CONTROLLER_URL` |
-| `NETRIS_VALIDATE_CERTS` | `NETRIS_VALIDATE_CERTS` (default `true`) |
-| `NETRIS_CA_CONFIGMAP` | Mounts `bundle.pem` of this customer-created ConfigMap in the AAP namespace read-only at `/etc/netris/ca/bundle.pem` and sets `NETRIS_CA_PATH`. The ConfigMap is required at pod start. |
+When `global.networking.provisioningEnabled` is `false`, the HostedCluster can
+still install. The endpoint lifecycle creates no provider jobs, ingress
+reservation, DNS records, or automatic ExternalIPAttachments.
 
-The installer renders these keys only when they are set, and the render fails
-unless `NETRIS_CONTROLLER_URL` is an `https://` URL and `NETRIS_VALIDATE_CERTS`
-is `"true"` or `"false"`. The installer reads them even when
-`networkFulfillment.enabled` is `false`. `NETRIS_CA_CONFIGMAP` applies only to
-cluster-fulfillment (CaaS) jobs: it is also written to `network-fulfillment-ig`,
-but networking jobs neither mount nor read it. The three keys cannot be set in
-`aap.instanceGroups.clusterFulfillment.config`.
-The other CaaS Netris settings go in the cluster-fulfillment instance group:
+This lifecycle applies to `ocp_small` and its CaaS wrappers, including
+`ocp_4_20_ai_maas`. The `ocp_ci_small` template keeps its CI DNS entry points
+(`caas_create.yaml` and `caas_delete.yaml`). CI obtains
+the API IP from the `kube-apiserver` Service and the ingress IP from
+ClusterOrder-labeled Agent inventory. The NICo template also keeps its direct
+`nico.steps.external_access` tasks and uses OSAC's `publish.yaml` and
+`clear.yaml` only for endpoint annotations.
+
+Netris manager settings and credentials belong to the networking operations
+instance group because its jobs run the generic Fabric Manager tasks. Put all
+required settings under `aap.instanceGroups.networkFulfillment.config` and
+credentials under `.secret`:
 
 ```yaml
 aap:
   instanceGroups:
-    clusterFulfillment:
-      enabled: true
-      config:
-        NETWORK_CLASS: netris
-        NETWORK_STEPS_COLLECTION: netris.steps
-        NETRIS_USERNAME: netris
-        NETRIS_SITE_ID: "5"
-        NETRIS_TENANT_ID: "1"
-        NETRIS_TENANT_NAME: Admin
-        NETRIS_MGMT_VPC_ID: "4"
-        NETRIS_MGMT_VPC_NAME: RH-Infra
-        NETRIS_RESOURCE_CLASS_MAP: '{"fc430": {...}}'
-      secret:
-        NETRIS_PASSWORD: "<password>"   # or the netris-credentials Secret
     networkFulfillment:
       enabled: true
       config:
         NETRIS_CONTROLLER_URL: https://netris.example.com
         NETRIS_VALIDATE_CERTS: "true"
         NETRIS_CA_CONFIGMAP: customer-netris-ca   # optional
+        NETRIS_USERNAME: netris
+        NETRIS_SITE_ID: "5"
+        NETRIS_TENANT_ID: "1"
+        NETRIS_MGMT_VPC_ID: "4"
+        NETRIS_BM_PROVISIONING_VNET: provisioning   # CaaS workers with physical attachments
+        NETRIS_RESOURCE_CLASS_MAP: '{"fc430": {"server_cluster_template_id": 89}}'   # BMaaS and FabricDomains only
+      secret: {}
 ```
 
-Instead of `clusterFulfillment.secret.NETRIS_PASSWORD`, the password can be
-kept in a Secret named `netris-credentials` (key `NETRIS_PASSWORD`) that is
-managed outside Helm in the AAP namespace; cluster-fulfillment jobs load it
-when it exists. Cluster-fulfillment jobs also mount the optional
-`agentless-net-inventory` ConfigMap at `/var/config/agentless-net` for the
-AgentlessNet CaaS steps.
+The example omits `NETRIS_PASSWORD` intentionally. For Helm deployments, supply
+`aap.instanceGroups.networkFulfillment.secret.NETRIS_PASSWORD` through the
+deployment's secure values-injection process. For manually managed AAP, populate
+the `network-fulfillment-ig` Secret through your secret-management process. Do
+not commit the credential in a values file or manifest.
+
+The networking job pod reads the ConfigMap and Secret named
+`network-fulfillment-ig`. The installer validates the controller URL,
+certificate-validation flag, and optional CA ConfigMap name. When
+`NETRIS_CA_CONFIGMAP` is set, the job mounts that ConfigMap's `bundle.pem`
+read-only at `/etc/netris/ca/bundle.pem` and sets `NETRIS_CA_PATH`; the
+ConfigMap must exist in the AAP namespace when the job starts.
+
+### Upgrade from the transitional CaaS dispatcher
+
+Remove the obsolete `NETWORK_STEPS_COLLECTION` and `NETWORK_CLASS` keys from
+values files. Move Netris manager settings and credentials from
+`clusterFulfillment.config` and `.secret` to `networkFulfillment.config` and
+`.secret`; the generic manager tasks run in the networking operations job
+group. On the first upgrade, do not use Helm `--reuse-values` with release
+values that still contain the old keys or cluster-fulfillment Netris settings.
+`--reuse-values` merges stored values into the upgrade, while `--reset-values`
+starts from chart defaults ([Helm upgrade options](https://helm.sh/docs/helm/helm_upgrade/)).
+Use a complete values file with `--reset-values`, omit both obsolete keys, and
+verify that manager settings are under `networkFulfillment` and the old
+cluster-fulfillment values are gone. Because `--reset-values` resets
+unspecified settings to chart defaults, include all customer overrides in that
+values file.
 
 ### Netris CA ConfigMap lifecycle
 
@@ -289,6 +355,7 @@ the schema or these rules, naming the field:
 
 - `fabricManager` is set; VMaaS needs `k8sManager`;
   `provisioningEnabled` needs `aap.instanceGroups.networkFulfillment.enabled`;
+- `kubernetesOnly` is absent until standalone provisioning is available;
 - the address plan in force: shares, sum, `overlay` > 0 exactly with
   `k8sManager`, `fabric` > 0 with BMaaS or CaaS, `lbVip` > 0 with CaaS;
 - canonical default CIDRs, the Subnet inside the VirtualNetwork, the prefix
@@ -302,9 +369,11 @@ plan, the default CIDRs and the rules, and then:
 - creates the NetworkClass when none exists;
 - otherwise fails with "NetworkClass <field>[, <field>] cannot change after
   installation; see Replacing the NetworkClass" when `fabric_manager`,
-  `k8s_manager`, `spec.defaults`, `spec.east_west_capabilities` or the address
-  plan in force (`spec.address_plan`) differ. The NetworkClass spec is
-  immutable after creation.
+  `k8s_manager`, `spec.defaults`, `spec.east_west_capabilities`,
+  `spec.external_ip_protocol_ports` or the address plan in force
+  (`spec.address_plan`) differ. The NetworkClass spec is immutable after
+  creation. A Fabric-backed installation sends no pairs, so a class created
+  before the field existed still matches and needs no replacement.
 
 ## Admission policy
 

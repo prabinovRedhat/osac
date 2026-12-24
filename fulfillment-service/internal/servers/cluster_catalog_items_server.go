@@ -86,10 +86,7 @@ func (b *ClusterCatalogItemsServerBuilder) Build() (result *ClusterCatalogItemsS
 	if err != nil {
 		return
 	}
-	outMapper, err := NewGenericMapper[*privatev1.ClusterCatalogItem, *publicv1.ClusterCatalogItem]().
-		SetLogger(b.logger).
-		SetStrict(false).
-		Build()
+	outMapper, err := newPublicMapper[*privatev1.ClusterCatalogItem, *publicv1.ClusterCatalogItem](b.logger, b.tenancyLogic)
 	if err != nil {
 		return
 	}
@@ -116,6 +113,7 @@ func (b *ClusterCatalogItemsServerBuilder) Build() (result *ClusterCatalogItemsS
 
 func (s *ClusterCatalogItemsServer) List(ctx context.Context,
 	request *publicv1.ClusterCatalogItemsListRequest) (response *publicv1.ClusterCatalogItemsListResponse, err error) {
+	ctx = withPublicAPIView(ctx)
 	privateRequest := &privatev1.ClusterCatalogItemsListRequest{}
 	privateRequest.SetOffset(request.GetOffset())
 	if request.HasLimit() {
@@ -130,6 +128,10 @@ func (s *ClusterCatalogItemsServer) List(ctx context.Context,
 	}
 
 	privateItems := privateResponse.GetItems()
+	if ctx, err = s.outMapper.prepareSecretReferenceLookups(ctx, privateItems...); err != nil {
+		s.logger.ErrorContext(ctx, "Failed to resolve Secret reference metadata for public projection", slog.Any("error", err))
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to process cluster catalog items")
+	}
 	publicItems := make([]*publicv1.ClusterCatalogItem, len(privateItems))
 	for i, privateItem := range privateItems {
 		publicItem := &publicv1.ClusterCatalogItem{}
@@ -172,6 +174,7 @@ func (s *ClusterCatalogItemsServer) Get(ctx context.Context,
 
 func (s *ClusterCatalogItemsServer) Create(ctx context.Context,
 	request *publicv1.ClusterCatalogItemsCreateRequest) (response *publicv1.ClusterCatalogItemsCreateResponse, err error) {
+	ctx = withPublicAPIView(ctx)
 	publicCatalogItem := request.GetObject()
 	if publicCatalogItem == nil {
 		err = grpcstatus.Errorf(grpccodes.InvalidArgument, "object is mandatory")
@@ -233,18 +236,14 @@ func (s *ClusterCatalogItemsServer) Update(ctx context.Context,
 		return nil, publicInputMappingError(err, "failed to process cluster catalog item")
 	}
 
-	if request.GetUpdateMask() == nil {
-		// Preserve private metadata under a row lock so a concurrent finalizer update cannot be lost.
+	if request.GetUpdateMask() == nil && privateCatalogItem.GetMetadata() == nil {
+		// A nil-mask update without metadata would clear the stored name, labels and annotations, so copy
+		// them from the locked row.
 		current, err := getLockedReferenceResource(ctx, s.delegate.generic.dao, id)
 		if err != nil {
 			return nil, resourceLookupError(err, "catalog item", id, "", grpccodes.NotFound)
 		}
-		metadata := cloneMessage(current.GetMetadata())
-		if privateCatalogItem.GetMetadata() == nil {
-			privateCatalogItem.SetMetadata(metadata)
-		} else {
-			privateCatalogItem.GetMetadata().SetFinalizers(metadata.GetFinalizers())
-		}
+		privateCatalogItem.SetMetadata(cloneMessage(current.GetMetadata()))
 	}
 
 	privateRequest := &privatev1.ClusterCatalogItemsUpdateRequest{}
@@ -274,11 +273,20 @@ func (s *ClusterCatalogItemsServer) Delete(ctx context.Context,
 	privateRequest := &privatev1.ClusterCatalogItemsDeleteRequest{}
 	privateRequest.SetId(request.GetId())
 
-	_, err = s.delegate.Delete(ctx, privateRequest)
+	privateResponse, err := s.delegate.Delete(ctx, privateRequest)
 	if err != nil {
 		return nil, err
 	}
 
+	publicCatalogItem := &publicv1.ClusterCatalogItem{}
+	err = s.outMapper.Copy(ctx, privateResponse.GetObject(), publicCatalogItem)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "Failed to map private cluster catalog item to public", slog.Any("error", err))
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to process cluster catalog item")
+	}
+
+	// Create the public response:
 	response = &publicv1.ClusterCatalogItemsDeleteResponse{}
+	response.SetObject(publicCatalogItem)
 	return
 }

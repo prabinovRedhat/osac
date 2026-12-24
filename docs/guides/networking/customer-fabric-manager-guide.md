@@ -1,12 +1,12 @@
 # OSAC Fabric Manager Guide
 
-**Audience:** a provider whose deployment enables VMaaS only, with its own Fabric Manager and OSAC's `cudn_evpn` Kubernetes Manager over the `evpn` network type.
+**Audience:** a provider whose deployment enables VMaaS and may also enable standard CaaS, with its own Fabric Manager and OSAC's `cudn_evpn` Kubernetes Manager over the `evpn` network type. This guide covers standard CaaS guest ingress and the physical worker attachment tasks; standalone BMaaS provisioning is outside its scope.
 
 This guide shows how to build, test, deploy, and run an OSAC **Fabric Manager**. A Fabric Manager is the one network manager a provider writes.
 
 The examples call your company **Acme**. Replace `acme` and `ACME` with your own names. Replace every Acme fabric API call (marked `PLACEHOLDER`) with your backend's API.
 
-The guide has every rule a VMaaS-only Fabric Manager acts on, so you can build the manager from this guide alone.
+The guide covers the 16 VMaaS task files and the physical CaaS worker path of `apply_network_attachment`, `delete_network_attachment`, and `query_dhcp_lease`. You can build a manager for VMaaS and standard CaaS from this guide alone.
 
 **Contents**
 
@@ -39,7 +39,7 @@ The guide has every rule a VMaaS-only Fabric Manager acts on, so you can build t
   - [Settings and secrets](#settings-and-secrets)
   - [Registration manifest](#registration-manifest)
 - [6. Verify in a lab and go live](#6-verify-in-a-lab-and-go-live)
-  - [Verify in a lab](#verify-in-a-lab)
+  - [Run the conformance suite](#run-the-conformance-suite)
   - [Go-live checklist](#go-live-checklist)
 - [7. Operate and change a manager](#7-operate-and-change-a-manager)
   - [Read the status](#read-the-status)
@@ -68,7 +68,7 @@ Open Sovereign AI Cloud (OSAC) is an open-source platform that organizations use
 | Deliverable | What it is | Details |
 |---|---|---|
 | Collection and role | One Ansible collection with one role. | [Create the collection and role](#create-the-collection-and-role) |
-| 16 task files | One Ansible task file per named operation, such as `create_subnet`. | [The task files you write](#the-task-files-you-write) |
+| Task files | 16 Ansible task files for VMaaS; for CaaS add the physical worker path to `apply_network_attachment`, `delete_network_attachment`, and `query_dhcp_lease`. | [The task files you write](#the-task-files-you-write) |
 | Image | OSAC's base image with your collection. | [Build the image](#build-the-execution-environment-image) |
 | Settings and secrets | Each key and its value, for the Cloud Infrastructure Admin. | [Settings and secrets](#settings-and-secrets) |
 | Registration manifest | One ConfigMap that registers your manager. | [Registration manifest](#registration-manifest) |
@@ -80,10 +80,10 @@ Read part 1 first. It explains how OSAC uses your manager. Then follow parts 2 t
 
 1. **Plan done.** You know what your fabric must provide ([2. Plan your manager](#2-plan-your-manager)).
 2. **First task runs.** `create_virtual_network` runs without OSAC and returns `l3_vni` ([Run your first task](#run-your-first-task)).
-3. **All tasks built.** All 16 task files exist ([3. Build your manager](#3-build-your-manager)).
+3. **All tasks built.** The 16 VMaaS task files exist, plus the physical worker path (`query_dhcp_lease`) if the deployment enables CaaS ([3. Build your manager](#3-build-your-manager)).
 4. **All tasks tested.** Every task passes without OSAC ([4. Test your tasks](#4-test-your-tasks)).
 5. **Handed over.** The Cloud Infrastructure Admin has what the install needs ([5. Hand over your manager](#5-hand-over-your-manager)).
-6. **Live.** Your manager passes in an OSAC lab and you go live ([6. Verify in a lab and go live](#6-verify-in-a-lab-and-go-live)).
+6. **Live.** Your manager passes the lab data-path checks and, when the release ships your service profile, the conformance suite. Then you go live ([6. Verify in a lab and go live](#6-verify-in-a-lab-and-go-live)).
 
 Part 7 is for running the manager.
 
@@ -140,7 +140,7 @@ API IDs are lowercase UUIDs (36 characters). They are never reused, so you can d
 | Default VirtualNetwork | The VirtualNetwork that tenant onboarding creates. Default Subnet and default SecurityGroup work the same way. |
 | Cloud Infrastructure Admin | The provider person who manages core infrastructure and installs OSAC. |
 | Owner | Who deletes a FAILED resource: the tenant, or the Cloud Infrastructure Admin for an ExternalIPPool. |
-| VMaaS, CaaS, BMaaS | Virtual machine, cluster, and bare-metal host as a service. This guide covers VMaaS only. |
+| VMaaS, CaaS, BMaaS | Virtual machine, cluster, and bare-metal host as a service. This guide covers VMaaS, standard CaaS guest ingress, and physical CaaS worker attachments; standalone BMaaS provisioning is outside scope. |
 | Fulfillment service | OSAC's API service, with its database. |
 | OSAC operator | The Kubernetes controllers of OSAC. They act on OSAC CRs and run AAP jobs. |
 | OSAC installer | The Helm charts that deploy OSAC. |
@@ -152,9 +152,9 @@ The networking resource kinds are VirtualNetwork, Subnet, SecurityGroup, Externa
 | Kind | Meaning |
 |---|---|
 | ComputeInstance | The API resource for a VM. |
-| NetworkAttachment | OSAC's internal hub CR for a VM's attachment to its Subnet and SecurityGroups ([VM attachment tasks](#vm-attachment-tasks)). |
-| VM attachment | A NetworkAttachment, or the tasks that run for one. |
-| ExternalIPAttachment, or ExternalIP attachment | Inbound access to a VM through a public address. It is unrelated to a VM attachment. |
+| NetworkAttachment | OSAC's internal hub CR for a VM or bare-metal worker's attachment to its Subnet and SecurityGroups. CaaS workers use the physical interface path ([CaaS worker physical attachments](#caas-worker-physical-attachments)). |
+| VM attachment | A NetworkAttachment for a VM, or the tasks that run for one. |
+| ExternalIPAttachment, or ExternalIP attachment | Inbound access to a workload endpoint through a public address. It is unrelated to a NetworkAttachment. |
 
 **Kubernetes and AAP**
 
@@ -349,7 +349,7 @@ You build and test without OSAC. You hand your manager over before OSAC is insta
 - **While you build.** Write and test the tasks ([3. Build your manager](#3-build-your-manager), [4. Test your tasks](#4-test-your-tasks)) and your manager design.
 - **Before the OSAC install.** Agree on the shared values with the Cloud Infrastructure Admin, and prepare your fabric. Hand over your image, settings, secrets, and registration manifest ([5. Hand over your manager](#5-hand-over-your-manager)).
 - **During the install.** The Cloud Infrastructure Admin installs OSAC with your manager, following the [OSAC installation guide](../installation/customer-install-guide.md#44-installing-with-provider-networking).
-- **After the install.** Verify your manager in a lab, then go live ([6. Verify in a lab and go live](#6-verify-in-a-lab-and-go-live)).
+- **After the install.** Repeat the lab data-path checks and, when the release ships your service profile, run the conformance suite. Then go live ([6. Verify in a lab and go live](#6-verify-in-a-lab-and-go-live)).
 
 The shared values are fixed once OSAC is installed ([Shared values](#agree-on-the-shared-values-and-prepare-your-fabric)). Choose them with care, and size the VNI range with headroom. The Acme tasks read that range as `ACME_FABRIC_VNI_RANGE`, so agree on it now, unless your fabric allocates VNIs itself.
 
@@ -431,21 +431,122 @@ OVN-Kubernetes:           gateway 10.0.1.1/24 on every hub node; routes into
                          IP-VRF 20001 (symmetric IRB)
 ```
 
-Your lab verification checks that VMs reach their gateway, each other, and the outside ([Verify in a lab](#verify-in-a-lab)).
+Verify the manager against the release with the conformance suite ([Run the conformance suite](#run-the-conformance-suite)).
 
 ### The task files you write
 
-You write 16 task files:
+You write 16 task files for VMaaS:
 
 | Tasks | What to do |
 |---|---|
 | `create_virtual_network`, `delete_virtual_network`, `create_external_ip_pool`, `delete_external_ip_pool`, `create_external_ip`, `delete_external_ip`, `attach_external_ip`, `detach_external_ip`, `create_nat_gateway`, `delete_nat_gateway` | Implement. `create_virtual_network` allocates and returns `l3_vni`. |
-| `create_subnet`, `delete_subnet` | Implement the segment and EVPN duties. Serve no DHCP ([Address layout](#use-the-subnet-address-layout)). |
-| `create_security_group`, `delete_security_group`, `apply_network_attachment`, `delete_network_attachment` | Enforce SecurityGroups with your fabric's ACLs, or make all four documented no-ops ([SecurityGroup tasks](#securitygroup-tasks)). |
+| `create_subnet`, `delete_subnet` | Implement the segment and EVPN duties. When `ipam.physical_ipv4_cidrs` is non-empty, create or enable Fabric DHCP over that recorded range at Subnet creation and repair it on every rerun; a physical attachment also repairs it before moving a port. An empty physical pool leaves DHCP off. OSAC's Netris manager with `netris_evpn_vnet_gateway_mode: none` deliberately creates no gateway and no DHCP ([Address layout](#use-the-subnet-address-layout)). |
+| `create_security_group`, `delete_security_group` | Enforce SecurityGroups with your fabric's ACLs, or make both documented no-ops ([SecurityGroup tasks](#securitygroup-tasks)). |
+| `apply_network_attachment`, `delete_network_attachment` | For VM overlay attachments, bind or unbind the address and SecurityGroups in your fabric, or use the documented no-op when your fabric does not enforce them. For physical CaaS workers, apply and clean up the host-port attachment ([CaaS worker physical attachments](#caas-worker-physical-attachments)). |
 
 The segment and EVPN duties of `create_subnet` and `delete_subnet` are never a no-op. Neither are those of `create_virtual_network`.
 
-The contract also defines Fabric tasks for BMaaS and CaaS. OSAC never calls them in a VMaaS-only deployment, so you write no files for them.
+For standard CaaS, add this task file:
+
+| Task | What to do |
+|---|---|
+| `query_dhcp_lease` | Return the DHCP lease of a physical worker interface ([CaaS worker physical attachments](#caas-worker-physical-attachments)). |
+
+OSAC assigns each CaaS ClusterOrder's guest ingress address from the Subnet's `lb_vip_ipv4_cidrs` before the fabric is involved. The operator passes that address to your Fabric's `attach_external_ip` task as `destination.address`; the ClusterOrder's `spec.ingressAllocatedAddress` is the durable record used by Fulfillment and the guest configuration. Your fabric only carries the L2 announcement for that address; you implement no reservation or release task.
+
+#### CaaS worker physical attachments
+
+When a CaaS ClusterOrder requests physical workers, OSAC creates a physical
+NetworkAttachment for each worker BareMetalInstance. In the Fabric task input,
+the BareMetalInstance host name is `target.host_name`; the interface name and
+MAC address are `network_attachment.interface.name` and
+`network_attachment.interface.mac_address`. The input also includes the
+NetworkAttachment target, Subnet and VirtualNetwork snapshots, and
+`ipam.physical_ipv4_cidrs`.
+
+The Netris physical DHCP range is served to MAC addresses on the Subnet V-Net;
+Netris does not reserve those leases by attachment MAC. The current Netris task
+set does not establish DHCP isolation between physical workers and overlay VMs.
+Until the provider verifies an isolation mechanism, such as a separate V-Net or
+MAC-scoped DHCP, do not share a Netris Subnet between physical CaaS workers and
+overlay VMs.
+
+Netris does not enforce the referenced SecurityGroup rules on physical worker
+ports: its SecurityGroup tasks are no-ops. Do not rely on `security_group_ids`
+as a firewall for these ports; use a provider-enforced policy. Netris
+SecurityGroup rule reconciliation remains tracked by
+[OSAC-4888](https://redhat.atlassian.net/browse/OSAC-4888).
+
+- **Apply:** configure the specified host port to attach to the Subnet network
+  and ensure the physical address range can provide the worker's DHCP lease.
+  With Netris, this enables DHCP over the physical range and detaches every host
+  port from `NETRIS_BM_PROVISIONING_VNET`, then attaches the selected interface
+  to the Subnet V-Net. Other host ports remain detached.
+- **Lease lookup:** after the BareMetalInstance reports
+  `NetworkHandoffComplete`, OSAC runs `query_dhcp_lease`. Return
+  `dhcp_lease: {ip_address, mac_address}` for the input interface MAC. The
+  address must be a canonical IPv4 address inside `physical_ipv4_cidrs`, not the
+  Subnet network, broadcast, or gateway address. A missing or ambiguous lease
+  is retryable.
+- **Delete:** undo the physical attachment and make cleanup safe to retry. With
+  Netris, detach the selected interface from the Subnet V-Net and restore only
+  that interface to `NETRIS_BM_PROVISIONING_VNET`; an already absent host, VPC,
+  or V-Net is a successful cleanup. Operators must restore any other host ports
+  that were detached during apply.
+
+**Example task input.** These three tasks use the same stored input; only
+`osac_job_vars.task` changes. OSAC runs `apply_network_attachment` first,
+`query_dhcp_lease` after network handoff, and `delete_network_attachment`
+during cleanup.
+
+```yaml
+osac_job_vars:
+  manager: {name: acme_fabric, type: fabric, ansible_role: acme.network.fabric}
+  task: apply_network_attachment
+  tenant: tenant-a
+  resource:
+    apiVersion: osac.openshift.io/v1alpha1
+    kind: NetworkAttachment
+    id: 9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+    metadata: {name: na-9c8b7a6d, namespace: osac-networking, uid: 5e4d3c2b-1a09-4f8e-a7d6-c5b4a3928170, generation: 1}
+    spec:
+      target: {kind: BareMetalInstance, id: 9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d}
+      subnet: 8a2b4c6d-1e3f-4a5b-9c7d-2e4f6a8b0c12
+  target:
+    kind: BareMetalInstance
+    id: 9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d
+    host_name: rack1-node3
+  network_attachment:
+    subnet: 8a2b4c6d-1e3f-4a5b-9c7d-2e4f6a8b0c12
+    interface:
+      type: physical
+      name: data-0
+      mac_address: "aa:bb:cc:dd:ee:ff"
+    security_group_ids: [7b6a5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d]
+  virtual_network:
+    apiVersion: osac.openshift.io/v1alpha1
+    kind: VirtualNetwork
+    id: 3f1c9a2e-7b4d-4e8a-9c6f-0d2e4b6a8c10
+    metadata: {name: vn-3f1c9a2e, namespace: osac-networking, uid: 0e9d8c7b-6a5f-4e3d-8c2b-1a0f9e8d7c6b, generation: 1}
+    spec: {ipv4Cidr: 10.0.0.0/16}
+    status: {l3Vni: 20001}
+  subnet:
+    apiVersion: osac.openshift.io/v1alpha1
+    kind: Subnet
+    id: 8a2b4c6d-1e3f-4a5b-9c7d-2e4f6a8b0c12
+    metadata: {name: subnet-8a2b4c6d, namespace: osac-networking, uid: 4f0e1d2c-aaaa-4bbb-8ccc-123456789abc, generation: 1}
+    spec: {ipv4Cidr: 10.0.1.0/24}
+  ipam:
+    gateway_ipv4: 10.0.1.1
+    overlay_ipv4_cidrs: [10.0.1.0/25]
+    physical_ipv4_cidrs: [10.0.1.128/26]
+    lb_vip_ipv4_cidrs: [10.0.1.192/26]
+```
+
+For the other two calls, retain every value above and set `task` to
+`query_dhcp_lease` or `delete_network_attachment`.
+
+The VM overlay path remains as described in [VM attachment tasks](#vm-attachment-tasks).
 
 ### Names
 
@@ -485,7 +586,7 @@ Test each task as soon as it works ([4. Test your tasks](#4-test-your-tasks)).
 
 ### Create the collection and role
 
-Create one Ansible collection with one role that holds the 16 task files ([The task files you write](#the-task-files-you-write)). Each task is the file `roles/<role>/tasks/<task>.yaml` (or `.yml`). OSAC runs only the fixed task names.
+Create one Ansible collection with one role that holds the 16 VMaaS task files, plus the physical worker path when CaaS is enabled ([The task files you write](#the-task-files-you-write)). Each task is the file `roles/<role>/tasks/<task>.yaml` (or `.yml`). OSAC runs only the fixed task names.
 
 The role may also hold:
 
@@ -509,6 +610,7 @@ acme_collections/ansible_collections/acme/network/
     ├── delete_security_group.yaml
     ├── apply_network_attachment.yaml
     ├── delete_network_attachment.yaml
+    ├── query_dhcp_lease.yaml                 # CaaS physical worker path
     ├── create_external_ip_pool.yaml
     ├── delete_external_ip_pool.yaml
     ├── create_external_ip.yaml
@@ -577,7 +679,9 @@ osac_job_vars:
 - A parent's API ID (`virtual_network.id` here) is enough to find your backend objects for that parent.
 - OSAC passes the whole parent snapshot so that a task never reads OSAC CRs. Retries and the delete then also see the same parent values, taken from the stored input. Beyond the ID, a Subnet task needs only the VirtualNetwork's accepted `l3Vni`.
 - A snapshot `spec` holds only the fields its task section lists ([Task details](#task-details)), in camelCase (`spec: {}` when none). A key the task does not list is absent.
-- Parent snapshots carry only `spec.ipv4Cidr` (a pool: `spec.cidrs`). The exception is the VirtualNetwork snapshot on a Subnet or NetworkAttachment task, which also carries its accepted `status.l3Vni`.
+- Subnet snapshots carry `spec.ipv4Cidr`. Pool snapshots carry `spec.cidrs`. The
+  VirtualNetwork snapshot on a Subnet or NetworkAttachment task also carries
+  its accepted `status.l3Vni`.
 - Keys and results use snake_case.
 - IPv4 addresses are dotted decimal without leading zeros or a prefix length. CIDRs have zero host bits. Return values in the same formats.
 - OSAC stores the input once. Retries and the matching delete or detach reuse it ([Stored input](#stored-input)).
@@ -1032,7 +1136,7 @@ The Subnet stays FAILED, and the tenant deletes it.
 
 OSAC computes each Subnet's layout once, at Subnet create, from the address plan stored with the Subnet. It records the layout in `Subnet.status.ipam` and passes it to both managers as `osac_job_vars.ipam`. Every later task gets the recorded layout.
 
-The plan gives the shares `overlay`, `fabric`, and `lbVip` of the Subnet's addresses. With VMaaS only, the default is 0.75/0.25/0.
+The plan gives the shares `overlay`, `fabric`, and `lbVip` of the Subnet's addresses. With VMaaS only, the default is 0.75/0.25/0. CaaS requires `lbVip` greater than zero so OSAC has addresses to assign for cluster ingress.
 
 From the network address, OSAC places the ranges in the order overlay, fabric, lbVip. Each range is the fewest aligned CIDRs in ascending order. A share of 0 gives `[]`.
 
@@ -1049,17 +1153,19 @@ ipam:                                    # Subnet 10.0.1.0/24, plan 0.75/0.25/0
 | `gateway_ipv4` | Network address plus one, in every plan. | OVN-Kubernetes, as the VM gateway on every hub node. Your fabric routes VM traffic into the IP-VRF and may also serve it ([Gateway rule](#gateway)). |
 | `overlay_ipv4_cidrs` | The `overlay` share; never empty with `cudn_evpn`. | `cudn_evpn`, for VM addresses. |
 | `physical_ipv4_cidrs` | The `fabric` share. | Your range: your own devices on the Subnet (for example appliances or router ports). |
-| `lb_vip_ipv4_cidrs` | The `lbVip` share. | No one: `[]` with the default plan. |
+| `lb_vip_ipv4_cidrs` | The `lbVip` share. | OSAC's guest ingress allocation for CaaS ClusterOrders; `[]` with the VMaaS-only default plan. |
 
-Accept any `lb_vip_ipv4_cidrs` list (a set `addressPlan` may fill it), and never use an address from it.
+Accept any `lb_vip_ipv4_cidrs` list (a set `addressPlan` may fill it). For CaaS, OSAC assigns one address from this range to each ClusterOrder's ingress endpoint. The operator records it on the ClusterOrder as `spec.ingressAllocatedAddress` and passes it to your Fabric's `attach_external_ip` task as `destination.address`. Do not use these addresses for other fabric devices.
+
+The allocation is Fulfillment's, not the Fabric Manager's. Fulfillment selects a canonical address from `ipam.lb_vip_ipv4_cidrs` that is not the parent Subnet's network, broadcast, or gateway address, commits it while holding the Subnet lock, and reuses the same address for the Cluster on retry and for the ClusterOrder's whole lifetime. The fabric only carries the L2 announcement for the assigned address. When the Cluster record is deleted the address becomes free for another ClusterOrder on the Subnet; no Fabric release task runs.
 
 Rules:
 
 - Read the lists. Never compute ranges from the Subnet CIDR or the plan.
 - The plan never changes after installation, and a recorded layout never changes, so no address moves.
 - Any list may be `[]`, and every task accepts it. With an empty `physical_ipv4_cidrs`, use no Subnet address for a fabric device.
-- **DHCP.** Serve no DHCP on a VMaaS Subnet. OVN-Kubernetes assigns the VM addresses, and a second server on the shared segment could answer a VM.
-- VMs get their address, the Subnet's prefix, `gateway_ipv4` as router (for example `10.0.1.17/24` via `10.0.1.1`), and the cluster DNS, from `cudn_evpn`'s DHCP. Your manager has no DNS task.
+- **DHCP.** `cudn_evpn` uses OVN-Kubernetes DHCP for VM addresses from `overlay_ipv4_cidrs`. OSAC's Netris manager enables DHCP for `physical_ipv4_cidrs` when it creates the Subnet's V-Net and that range is non-empty, and repairs it on every rerun; a physical attachment also enables it before moving a port. The pool stays enabled after the attachment is removed. A custom Fabric Manager must follow the same split: create Fabric DHCP when `physical_ipv4_cidrs` is non-empty, reserve addresses outside the overlay from OVN allocation, and serve DHCP to its physical interfaces from the physical range.
+- VMs get their address from OVN-Kubernetes DHCP, with the Subnet's prefix and `gateway_ipv4` as router (for example `10.0.1.17/24` via `10.0.1.1`), plus cluster DNS. Netris DHCP cannot filter by MAC, so a physical-range offer can reach VMs on the shared segment; whether a VM accepts it remains an open lab check.
 - Allocate only from your own range. Never use the network address or broadcast address for a fabric device.
 - Use `gateway_ipv4` only to serve the Subnet's gateway under the [Gateway rule](#gateway). Every other address for your own Subnet devices comes from `physical_ipv4_cidrs`.
 - Every CIDR of a layout has at least 16 addresses. OSAC rejects a Subnet whose prefix is too long for the plan (/26 for 0.75/0.25/0).
@@ -1077,12 +1183,12 @@ Implement and test the tasks in the order of this table. Each resource needs the
 | `create_virtual_network` / `delete_virtual_network` | A private network with its own routing, kept apart from every other network. | `network_type` | `l3_vni`; optional `backend_id` | Your create and `cudn_evpn`'s succeed |
 | `create_subnet` / `delete_subnet` | An address range and L2 segment in that network, extended to the hub. OVN-Kubernetes serves the VM gateway there. | `virtual_network`, `ipam`, `network_type` | `network_segment: {type, l2_vni}` | Your create and `cudn_evpn`'s succeed |
 | `create_security_group` / `delete_security_group` | Firewall rules for VMs. `cudn_evpn` always enforces them; your fabric may enforce them too. | `virtual_network` | none | Your create and `cudn_evpn`'s succeed |
-| `apply_network_attachment` / `delete_network_attachment` | The VM's address bound to its SecurityGroups in your fabric (or a no-op). | `target`, `network_attachment`, `virtual_network`, `subnet`, `ipam` | none | `cudn_evpn`'s apply and yours succeed (the VM is network-ready) |
+| `apply_network_attachment` / `delete_network_attachment` | Bind or unbind the VM overlay address in your fabric (or use the documented no-op), and apply or clean up physical CaaS worker ports. | `target`, `network_attachment`, `virtual_network`, `subnet`, `ipam` | none | Overlay: both managers succeed; physical: the Fabric apply succeeds |
+| `query_dhcp_lease` | Read the lease for a physical CaaS worker interface after network handoff; OSAC records it separately from attachment readiness. | `target`, `network_attachment`, `virtual_network`, `subnet`, `ipam` | `dhcp_lease: {ip_address, mac_address}` | The lease MAC matches the input and its address is valid in `physical_ipv4_cidrs` |
 | `create_external_ip_pool` / `delete_external_ip_pool` | Public addresses that a Cloud Infrastructure Admin hands to OSAC. | none | none | Your create succeeds |
 | `create_external_ip` / `delete_external_ip` | One public address reserved for a tenant. | `external_ip_pool` | `external_ip` | Address accepted (ALLOCATED) |
 | `attach_external_ip` / `detach_external_ip` | Inbound access to a VM through a public address. | `external_ip`, `destination` | none | Your attach succeeds |
 | `create_nat_gateway` / `delete_nat_gateway` | Outbound access to the outside for a whole VirtualNetwork. | `virtual_network`, `external_ip`, `nat_gateway_context` | none | Your create succeeds |
-
 [Task details](#task-details) has what each task pair must do. Read its section before you write the pair.
 
 ## 4. Test your tasks
@@ -1321,9 +1427,10 @@ data:
 `data.capabilities`:
 
 - The value is comma-separated, with no spaces.
-- For a Fabric Manager in this deployment, the capability is `security_group_icmp`. A token that OSAC does not define for Fabric Managers fails the NetworkClass.
+- For a Fabric Manager in this deployment, the capabilities are `eastWestEthernet`, `security_group_icmp`, and `security_group_physical_noop`. A token that OSAC does not define for Fabric Managers fails the NetworkClass.
 - `security_group_icmp` means your `create_security_group` handles `icmp` rules. A documented no-op counts.
-- Acme declares it because its policy object enforces `icmp`. With `cudn_evpn` in the same NetworkClass, the derived result is still false ([ICMP](#icmp)).
+- `security_group_physical_noop` means physical SecurityGroup creation or attachment binding is a documented no-op, so physical worker traffic is unfiltered. OSAC then records `status.securityGroupPhysicalNoop=true` on the NetworkClass and the ClusterOrder reports the informational `WorkerSecurityGroupsUnfiltered` condition; it never claims filtering was applied.
+- Acme declares `security_group_icmp` because its policy object enforces `icmp`. With `cudn_evpn` in the same NetworkClass, the derived result is still false ([ICMP](#icmp)).
 - Leave the key out otherwise.
 
 Other rules:
@@ -1335,37 +1442,70 @@ Other rules:
 
 ## 6. Verify in a lab and go live
 
-Do this part once OSAC is installed with your manager in a lab that runs this OSAC release. Verify end to end, through OSAC's API, that OSAC works with your manager and your fabric. Then check every item of the go-live checklist.
+Do this part once OSAC is installed with your manager in a lab that runs this
+OSAC release. Verify your manager against the release with the conformance
+suite and verify the data path in the lab, then check every item of the
+go-live checklist.
 
-### Verify in a lab
+### Run the conformance suite
 
-Use a lab with only VMaaS enabled, provider networking enabled, and the NetworkClass READY with your manager and `cudn_evpn` ([installation guide, Section 4.4.6](../installation/customer-install-guide.md#446-checking-the-networkclass)). The [networking guide](../developer/networking-guide.md) shows how a tenant creates each resource.
+Run the conformance suite for this OSAC release against your lab. The suite,
+its configuration, its report, and the meaning of each result are covered in
+[Running the OSAC conformance suite](../conformance/running-the-conformance-suite.md).
 
-Check, in order:
+A `conformant` report is evidence only when it covers a service profile with
+tests. Read its individual test results; a `conformant` result alone does not
+mean every test passed. Record your manager's collection version and EE image
+digest with the report; `suiteImageDigest` is the suite, not your manager.
+Attach the report to your manager design. It does not replace the end-to-end
+lab verification below.
 
-1. **VirtualNetwork and Subnet.** A new VirtualNetwork and a Subnet in it become READY. Your fabric shows the VRF with its `l3_vni` and the segment with its `l2_vni`. Both have route targets `0:<VNI>` and are extended to every hub node.
-2. **VMs on one Subnet.** Two VMs on the Subnet become ready, with addresses in the Subnet's overlay range. They reach their gateway and each other.
-3. **A second Subnet.** `cudn_evpn` runs VMs only on the Subnet that owns the VirtualNetwork's hub network ([which Subnet that is](#cudn_evpn-behavior-on-the-hub)). A VM attachment on another Subnet fails as final and names this implementation limit. So you cannot test routing between Subnets with VMs. Check instead:
-   - A second Subnet in the VirtualNetwork becomes READY.
-   - Your fabric routes its `l2_vni` in the IP-VRF with the `l3_vni`, with route targets `0:<VNI>`.
-4. **Egress.** A VM reaches an outside address through the VirtualNetwork's NATGateway. It resolves names through the cluster DNS that `cudn_evpn`'s DHCP gives it.
-5. **Ingress.** An ExternalIP from an ExternalIPPool, attached to a VM, accepts SSH from outside the tenant networks, and the VM sees the client's address. A VM in the same VirtualNetwork reaches that ExternalIP too (hairpin).
-6. **SecurityGroups.** A rule allows traffic, its absence denies it, and a rule update takes effect on running VMs. If your fabric enforces SecurityGroups, also test traffic that crosses your switches.
-7. **Failures.** With your backend unreachable, a create stays PENDING with your message and the next retry time, and becomes READY once the backend is back. The API rejects a create on a full ExternalIPPool, so no job runs. To exercise the final failure of `create_external_ip`, make your backend run out before OSAC's counter does.
-8. **Deletes.** Deleting every resource, in any order the API accepts, leaves nothing in your backend for their API IDs.
+After a fix, build a new image, have the Cloud Infrastructure Admin roll it
+out (`aap.configAsCode.eeImage`), repeat the applicable
+[data-path checks](#verify-the-data-path), and rerun the conformance suite
+when the release ships your service profile.
 
-After a fix, build a new image and have the Cloud Infrastructure Admin roll it out (`aap.configAsCode.eeImage`) before you verify again.
+### Verify the data path
 
-Record the release, your collection version, your image digest, and the results with your manager design.
+The conformance report does not prove the data path in this release. Before
+go-live, verify end to end in the lab.
+
+When VMaaS is enabled:
+
+- two VMs on one Subnet reach their gateway and each other;
+- a VM reaches an outside address through a NATGateway;
+- an ExternalIP attached to a VM accepts ingress from outside the tenant
+  networks.
+
+When standard CaaS is enabled:
+
+- a cluster's assigned ingress address stays the same across retries and is not
+  handed to another cluster while that Cluster exists;
+- the cluster's API and `*.apps` endpoints answer, and pod egress uses the
+  NATGateway.
+
+For every manager:
+
+- if your fabric enforces SecurityGroups, a rule allows traffic, its absence
+  denies it, a rule update takes effect, and traffic that crosses your
+  switches is enforced. If your manager has documented SecurityGroup no-ops,
+  skip this check;
+- the VirtualNetwork and Subnet exist on your fabric with route targets
+  `0:<VNI>`, and a second Subnet's `l2_vni` is routed in the IP-VRF;
+- deleting every resource leaves no live object in your backend for its API
+  ID; a tombstone that rejects late writes may remain;
+- with your backend unreachable, a create stays PENDING with your message and
+  the next retry time, and becomes READY once the backend is back.
 
 ### Go-live checklist
 
 **Files and design**
 
 - [ ] Manager design published ([Your manager design](#your-manager-design)).
-- [ ] The 16 task files exist ([The task files you write](#the-task-files-you-write)).
+- [ ] The 16 VMaaS task files exist; when CaaS is enabled, also add `query_dhcp_lease` ([The task files you write](#the-task-files-you-write)).
+- [ ] For CaaS physical workers, `apply_network_attachment`, `query_dhcp_lease`, and `delete_network_attachment` implement the physical contract ([CaaS worker physical attachments](#caas-worker-physical-attachments)).
 - [ ] `create_virtual_network` and `create_subnet` always do their IP-VRF and MAC-VRF EVPN duties.
-- [ ] `create_subnet` serves no DHCP.
+- [ ] Any Fabric DHCP pool is disjoint from the addresses OVN-Kubernetes allocates.
 
 **Errors and results** ([Results and errors](#return-a-result-or-an-error))
 
@@ -1423,8 +1563,16 @@ Record the release, your collection version, your image digest, and the results 
 - [ ] Shared values agreed, and your fabric prepared, before the install.
 - [ ] Image, settings, secrets, and registration manifest handed over.
 - [ ] OSAC installed with your manager.
-- [ ] The lab verification ([Verify in a lab](#verify-in-a-lab)) passed with this OSAC release.
-- [ ] The lab results are recorded with your manager design.
+- [ ] End-to-end lab verification passed for the services you enable: the
+      VMaaS checks when VMaaS is enabled, the CaaS checks when CaaS is
+      enabled, and the fabric, retry, delete, and SecurityGroup checks for
+      every manager.
+- [ ] When this release ships the service profile your lab uses, a
+      `conformant` report that covers it is attached to your manager design,
+      with your manager's collection version and EE image digest.
+      If those profile tests are not available, the report cannot be produced,
+      the production support condition is not met, and the lab checks above
+      are readiness checks only.
 
 ## 7. Operate and change a manager
 
@@ -1472,7 +1620,10 @@ Hub objects your manager creates are not affected. A lost CR (for example after 
 
 1. Rebuild your image on the release's base image.
 2. Have the Cloud Infrastructure Admin roll it out.
-3. Repeat the lab verification ([Verify in a lab](#verify-in-a-lab)).
+3. Repeat the [data-path checks](#verify-the-data-path), including CaaS
+   guest ingress when CaaS is enabled, and rerun the
+   conformance suite when the release ships your service profile
+   ([Run the conformance suite](#run-the-conformance-suite)).
 
 The [installation guide](../installation/customer-install-guide.md#table-42-settings-fixed-at-installation) says which upgrades OSAC supports in place.
 
@@ -1480,7 +1631,9 @@ The [installation guide](../installation/customer-install-guide.md#table-42-sett
 
 1. Build a new image.
 2. Have the Cloud Infrastructure Admin roll it out.
-3. Repeat the lab verification.
+3. Repeat the [data-path checks](#verify-the-data-path), including CaaS
+   guest ingress when CaaS is enabled, and rerun the
+   conformance suite when it ships your service profile.
 
 New code handles state that older versions created for the same API IDs.
 
@@ -1579,7 +1732,7 @@ OSAC adds `network_type: evpn` at launch to `create_virtual_network`, `create_su
 - Create the Subnet's L2 segment in the VirtualNetwork's routing domain, with routes to its sibling Subnets.
 - Give it a MAC-VRF with its `l2_vni`, and extend it to the hub nodes.
 - OVN-Kubernetes serves `gateway_ipv4` as the VM gateway. You may serve it too under the [Gateway rule](#gateway).
-- Serve no DHCP ([Address layout](#use-the-subnet-address-layout)).
+- Coordinate any Fabric DHCP pool with the CUDN's reserved ranges ([Address layout](#use-the-subnet-address-layout)).
 - Accept `[]` for every range.
 - If your fabric cannot build the Subnet, fail with `retryable: false`.
 
@@ -1798,7 +1951,7 @@ The pattern in [Results and errors](#return-a-result-or-an-error) is the complet
 
 #### ExternalIPAttachment tasks
 
-**Called.** When an ExternalIPAttachment is created, after the ExternalIP is ALLOCATED and the VM is ready. Ready here means running, network-ready (your apply succeeded), with its address, and not being deleted. Detach: before the ExternalIP or the VM is deleted.
+**Called.** For a VM, when an ExternalIPAttachment is created, after the ExternalIP is ALLOCATED and the VM is ready. Ready here means running, network-ready (your apply succeeded), with its address, and not being deleted. For CaaS, OSAC also attaches an ExternalIP to the cluster API and ingress endpoints. Detach runs before the ExternalIP or target is deleted.
 
 **Input.** `resource`: ExternalIPAttachment snapshot (`spec: {}`); `external_ip: {id, address}`; `destination`.
 
@@ -1806,12 +1959,27 @@ The pattern in [Results and errors](#return-a-result-or-an-error) is the complet
 resource: {kind: ExternalIPAttachment, id: f5e6d7c8-b9a0-4b1c-9d2e-3f4a5b6c7d8e, spec: {}}
 external_ip: {id: e1a2b3c4-d5e6-4f7a-8b9c-0d1e2f3a4b5c, address: 198.51.100.19}
 destination:
-  address: 10.0.1.17                     # the VM address, in overlay_ipv4_cidrs
+  address: 10.0.1.17                     # VM or CaaS ingress address
   routing_domain:
-    type: tenant_virtual_network         # always
+    type: tenant_virtual_network         # VM and CaaS ingress attachments
     virtual_network_id: 3f1c9a2e-7b4d-4e8a-9c6f-0d2e4b6a8c10
     subnet_id: 8a2b4c6d-1e3f-4a5b-9c7d-2e4f6a8b0c12
 ```
+
+For the CaaS API endpoint, OSAC supplies the `provider_management` routing
+domain. Route that destination in the provider management VPC; with Netris,
+the task uses `NETRIS_MGMT_VPC_ID`:
+
+```yaml
+destination:
+  address: 192.0.2.20                   # the hosted-cluster API endpoint
+  routing_domain:
+    type: provider_management
+```
+
+Use the routing domain supplied in the task input. Do not look up a destination
+address without its domain: the same address can exist in separate routing
+domains.
 
 **Must do.**
 
@@ -1959,7 +2127,7 @@ With `cudn_evpn`, ICMP rules are never accepted, so your task does not get an `i
 - A NetworkPolicy cannot match ICMP, so `cudn_evpn` does not declare the registration capability `security_group_icmp`.
 - `cudn_evpn` fails an `icmp` rule as a final safety net.
 - OSAC accepts `PROTOCOL_ICMP` only when every manager of the NetworkClass declares `security_group_icmp`. With `cudn_evpn` that never holds, whatever your registration says.
-- The fulfillment API then rejects the create or update with `InvalidArgument`: `<ingress|egress> rule at index <n>: protocol icmp is not supported by this deployment's network managers; use protocol all, which includes ICMP`.
+- The fulfillment API then rejects the create or update with `InvalidArgument`: `<ingress|egress> rule at index <n>: protocol icmp is not supported by this deployment's network managers; remove the rule or use protocol all, which also allows TCP and UDP traffic`.
 - The CLI and the UI do not offer ICMP.
 
 Declare `security_group_icmp` only if your `create_security_group` handles `icmp` rules, or if it is a documented no-op. A manager that cannot enforce ICMP exactly leaves the capability out.
@@ -2255,7 +2423,8 @@ OSAC applies these checks to every job of your manager.
 | `create_virtual_network` | Required `l3_vni`; optional `backend_id` | [Checks below](#create_virtual_network-checks) |
 | `create_subnet` | `network_segment: {type, l2_vni}` (required) | [Checks below](#create_subnet-checks) |
 | `create_external_ip` | `external_ip: {address}` (required) | [Checks below](#create_external_ip-checks) |
-| Every other task | none | No `osac_result` is published. |
+| `query_dhcp_lease` | `dhcp_lease: {ip_address, mac_address}` (required) | The MAC matches the input interface. The canonical IPv4 address is in `ipam.physical_ipv4_cidrs` and is not the Subnet network, broadcast, or gateway address; see [CaaS worker physical attachments](#caas-worker-physical-attachments) |
+| Every other task except those listed above | none | No `osac_result` is published. |
 
 For `create_nat_gateway`, OSAC also checks that its dependencies still match the stored input ([NATGateway tasks](#natgateway-tasks)). A mismatch rejects the successful result as a final failure.
 
@@ -2299,4 +2468,5 @@ OSAC accepts the result only when `address` is a canonical IPv4 address and an e
 
 - [OSAC installation guide](../installation/customer-install-guide.md#44-installing-with-provider-networking)
 - [EVPN host networking for VMaaS](../installation/customer-install-guide.md#26-evpn-host-networking-for-vmaas), the hub side of the EVPN connection
+- [Running the OSAC conformance suite](../conformance/running-the-conformance-suite.md)
 - [Setting up networking with OSAC](../developer/networking-guide.md), the tenant's view

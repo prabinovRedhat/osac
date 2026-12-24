@@ -1,14 +1,9 @@
 import { useMemo } from 'react';
 
-import type { ComputeInstance } from '@osac/types';
+import { type ComputeInstance, SecurityGroups, Subnets, VirtualNetworks } from '@osac/types';
 
-import {
-  formatResourceIdForReview,
-  resourceDisplayName,
-  useSecurityGroups,
-  useSubnets,
-  useVirtualNetworks,
-} from '../../../api/v1/networking';
+import { useListResource } from '../../../api/use-resource';
+import { formatResourceIdForReview, resourceDisplayName } from '../../../api/v1/networking';
 
 export interface VmNetworkResource {
   id: string;
@@ -35,27 +30,34 @@ const findResourceReference = (
 };
 
 export const useVmNetworkAttachmentRows = (vm: ComputeInstance): VmNetworkAttachmentRow[] => {
-  const { data: virtualNetworks = [] } = useVirtualNetworks();
-  const { data: subnets = [] } = useSubnets();
-  const { data: securityGroups = [] } = useSecurityGroups();
+  const { data: virtualNetworksResponse } = useListResource(VirtualNetworks);
+  const virtualNetworks = virtualNetworksResponse?.items;
+  const { data: subnetsResponse } = useListResource(Subnets);
+  const subnets = subnetsResponse?.items;
+  const { data: securityGroupsResponse } = useListResource(SecurityGroups);
+  const securityGroups = securityGroupsResponse?.items;
 
   return useMemo((): VmNetworkAttachmentRow[] => {
     const attachments = vm.spec?.networkAttachments ?? [];
     const attachmentStatuses = vm.status?.computeNetworkAttachmentStatuses ?? [];
+    // With provider networking disabled, the operator names the primary NIC
+    // "default" and leaves the attachment status empty, so fall back to that
+    // interface's address when the attachment-specific status has no address
+    // (OSAC-8719). The API accepts at most one network attachment.
+    const defaultInterfaceIp =
+      vm.status?.interfaces?.find((iface) => iface.name === 'default')?.ipAddress || '';
     return attachments.map((attachment) => {
-      const subnet = subnets.find((item) => item.id === attachment.subnet?.id);
+      const subnet = subnets?.find((item) => item.id === attachment.subnet?.id);
       const virtualNetworkId = subnet?.spec?.virtualNetwork?.id ?? '';
       const attachmentStatus = attachmentStatuses.find(
         (status) => status.subnetRef === attachment.subnet?.id,
       );
-      const internalIp =
-        attachmentStatus?.ipAddress ||
-        (attachments.length === 1 ? (vm.status?.internalIpAddress ?? '') : '');
+      const internalIp = attachmentStatus?.ipAddress || defaultInterfaceIp;
       return {
-        virtualNetwork: findResourceReference(virtualNetworkId, virtualNetworks),
-        subnet: formatResourceIdForReview(attachment.subnet?.id ?? '', subnets),
+        virtualNetwork: findResourceReference(virtualNetworkId, virtualNetworks ?? []),
+        subnet: formatResourceIdForReview(attachment.subnet?.id ?? '', subnets ?? []),
         securityGroups: (attachment.securityGroups ?? [])
-          .map(({ id }) => findResourceReference(id, securityGroups))
+          .map(({ id }) => findResourceReference(id, securityGroups ?? []))
           .filter((resource): resource is VmNetworkResource => resource !== undefined),
         internalIp: internalIp || '-',
       };

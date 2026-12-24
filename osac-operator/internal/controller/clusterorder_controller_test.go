@@ -24,6 +24,7 @@ import (
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2" //nolint:revive,staticcheck
 	. "github.com/onsi/gomega"    //nolint:revive,staticcheck
+	configv1 "github.com/openshift/api/config/v1"
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -43,6 +44,11 @@ import (
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
+const (
+	standardCaaSTemplateID = "osac.templates.ocp_small"
+	maasCaaSTemplateID     = "osac.templates.ocp_4_20_ai_maas"
+)
+
 func readyClusterOrderNodePool(instanceType string, replicas int32) hypershiftv1beta1.NodePool {
 	return hypershiftv1beta1.NodePool{
 		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentNodeSetLabel: instanceType, agentInstanceTypeLabel: instanceType}},
@@ -51,9 +57,11 @@ func readyClusterOrderNodePool(instanceType string, replicas int32) hypershiftv1
 		},
 		Status: hypershiftv1beta1.NodePoolStatus{
 			Replicas: replicas,
+			Version:  "4.18.0",
 			Conditions: []hypershiftv1beta1.NodePoolCondition{
-				{Type: hypershiftv1beta1.NodePoolAllMachinesReadyConditionType, Status: corev1.ConditionTrue},
-				{Type: hypershiftv1beta1.NodePoolReadyConditionType, Status: corev1.ConditionTrue},
+				{Type: hypershiftv1beta1.NodePoolAllMachinesReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 1},
+				{Type: hypershiftv1beta1.NodePoolReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 1},
+				{Type: hypershiftv1beta1.NodePoolUpdatingVersionConditionType, Status: corev1.ConditionFalse, ObservedGeneration: 1},
 			},
 		},
 	}
@@ -547,6 +555,65 @@ var _ = Describe("ClusterOrder Controller", func() {
 			Expect(instance.Status.DesiredConfigVersion).To(Equal(firstHash))
 		})
 
+		It("should include node-request release images in the spec hash", func() {
+			reconciler := &ClusterOrderReconciler{}
+			nodeRequest := v1alpha1.NodeRequest{
+				NodeSet: "compute", NumberOfNodes: 1,
+				BareMetal: &v1alpha1.BareMetalNodeSpec{InstanceType: "worker"},
+			}
+			instance1 := &v1alpha1.ClusterOrder{
+				Spec: v1alpha1.ClusterOrderSpec{
+					TemplateID: "template-a",
+					NodeRequests: []v1alpha1.NodeRequest{func() v1alpha1.NodeRequest {
+						request := nodeRequest
+						request.ReleaseImage = "quay.io/ocp/release:4.17.0"
+						return request
+					}()},
+				},
+			}
+			instance2 := &v1alpha1.ClusterOrder{
+				Spec: v1alpha1.ClusterOrderSpec{
+					TemplateID: "template-a",
+					NodeRequests: []v1alpha1.NodeRequest{func() v1alpha1.NodeRequest {
+						request := nodeRequest
+						request.ReleaseImage = "quay.io/ocp/release:4.18.0"
+						return request
+					}()},
+				},
+			}
+			Expect(reconciler.handleDesiredConfigVersion(instance1)).To(Succeed())
+			Expect(reconciler.handleDesiredConfigVersion(instance2)).To(Succeed())
+			Expect(instance1.Status.DesiredConfigVersion).NotTo(Equal(instance2.Status.DesiredConfigVersion))
+		})
+
+		It("should skip dispatch after an annotation-only edit", func() {
+			instance := &v1alpha1.ClusterOrder{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{v1alpha1.UpgradeAttemptIDAnnotation: "cluster-id"},
+				},
+				Spec: v1alpha1.ClusterOrderSpec{TemplateID: "template-a"},
+				Status: v1alpha1.ClusterOrderStatus{
+					ProvisioningJobs: []v1alpha1.JobStatus{{
+						Type: v1alpha1.JobTypeProvision, JobID: "job-1",
+						State: v1alpha1.JobStateSucceeded,
+					}},
+				},
+			}
+			reconciler := &ClusterOrderReconciler{}
+			Expect(reconciler.handleDesiredConfigVersion(instance)).To(Succeed())
+			job := &instance.Status.ProvisioningJobs[0]
+			job.ConfigVersion = instance.Status.DesiredConfigVersion
+
+			instance.Annotations[v1alpha1.UpgradeAttemptIDAnnotation] = "annotation-only-id"
+			Expect(reconciler.handleDesiredConfigVersion(instance)).To(Succeed())
+			action, latestJob := provisioning.EvaluateAction(&provisioning.State{
+				Jobs:                 &instance.Status.ProvisioningJobs,
+				DesiredConfigVersion: instance.Status.DesiredConfigVersion,
+			}, func() bool { return false })
+			Expect(action).To(Equal(provisioning.Skip))
+			Expect(latestJob.JobID).To(Equal("job-1"))
+		})
+
 		It("should produce different hash for different spec", func() {
 			reconciler := &ClusterOrderReconciler{}
 			instance1 := &v1alpha1.ClusterOrder{
@@ -676,6 +743,81 @@ var _ = Describe("ClusterOrder Controller", func() {
 			Expect(instance.IsStatusConditionTrue(v1alpha1.ConditionControlPlaneAvailable)).To(BeTrue())
 			Expect(instance.IsStatusConditionTrue(v1alpha1.ConditionClusterAvailable)).To(BeTrue())
 		})
+
+		DescribeTable("sets WorkersReady from live NodePool capacity",
+			func(name string, replicas int32, expectedReady bool) {
+				instance := &v1alpha1.ClusterOrder{
+					ObjectMeta: metav1.ObjectMeta{Name: "workers-" + name + "-live", Namespace: "default"},
+					Status:     v1alpha1.ClusterOrderStatus{Phase: v1alpha1.ClusterOrderPhaseProgressing},
+					Spec: v1alpha1.ClusterOrderSpec{
+						NodeRequests: []v1alpha1.NodeRequest{{
+							NodeSet: "worker", BareMetal: &v1alpha1.BareMetalNodeSpec{InstanceType: "worker"}, NumberOfNodes: 1,
+						}},
+					},
+				}
+				hc := &hypershiftv1beta1.HostedCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "workers-" + name + "-live", Namespace: "default"},
+					Status: hypershiftv1beta1.HostedClusterStatus{Conditions: []metav1.Condition{
+						{Type: string(hypershiftv1beta1.HostedClusterAvailable), Status: metav1.ConditionTrue},
+						{Type: string(hypershiftv1beta1.HostedClusterDegraded), Status: metav1.ConditionFalse},
+						{Type: string(hypershiftv1beta1.ClusterVersionSucceeding), Status: metav1.ConditionTrue},
+					}},
+				}
+				initialReplicas := int32(1)
+				if expectedReady {
+					initialReplicas = 0
+				}
+				nodePool := readyClusterOrderNodePool("worker", initialReplicas)
+				nodePool.ObjectMeta = metav1.ObjectMeta{
+					Name:      "workers-" + name + "-live-worker",
+					Namespace: "default",
+					Labels: map[string]string{
+						agentNodeSetLabel:         "worker",
+						osacClusterOrderNameLabel: instance.Name,
+						agentInstanceTypeLabel:    "worker",
+					},
+				}
+				Expect(k8sClient.Create(ctx, &nodePool)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &nodePool))).To(Succeed())
+				})
+				nodePool.Status.Conditions = []hypershiftv1beta1.NodePoolCondition{
+					{Type: hypershiftv1beta1.NodePoolAllMachinesReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 1},
+					{Type: hypershiftv1beta1.NodePoolReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 1},
+					{Type: hypershiftv1beta1.NodePoolUpdatingVersionConditionType, Status: corev1.ConditionFalse, ObservedGeneration: 1},
+				}
+				nodePool.Status.Version = "4.18.0"
+				statusBase := nodePool.DeepCopy()
+				statusBase.Status = hypershiftv1beta1.NodePoolStatus{}
+				nodePool.Status.Replicas = replicas
+				Expect(k8sClient.Status().Patch(ctx, &nodePool, client.MergeFrom(statusBase))).To(Succeed())
+				reconciler.Client = k8sClient
+
+				stored := &hypershiftv1beta1.NodePool{}
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&nodePool), stored)).To(Succeed())
+				Expect(stored.Status.Replicas).To(Equal(replicas))
+				Expect(stored.Status.Conditions).To(HaveLen(3))
+				Expect(stored.Status.Conditions[0].Status).To(Equal(corev1.ConditionTrue))
+				Expect(stored.Status.Conditions[1].Status).To(Equal(corev1.ConditionTrue))
+				Expect(stored.Status.Conditions[2].Status).To(Equal(corev1.ConditionFalse))
+				Expect(reconciler.handleHostedCluster(ctx, instance, hc)).To(Succeed())
+
+				workersReady := apimeta.FindStatusCondition(instance.Status.Conditions, v1alpha1.ConditionWorkersReady)
+				Expect(workersReady).NotTo(BeNil())
+				expectedStatus := metav1.ConditionFalse
+				if expectedReady {
+					expectedStatus = metav1.ConditionTrue
+				}
+				Expect(workersReady.Status).To(Equal(expectedStatus))
+				expectedReason := v1alpha1.ReasonAsExpected
+				if !expectedReady {
+					expectedReason = v1alpha1.ReasonWorkersJoining
+				}
+				Expect(workersReady.Reason).To(Equal(expectedReason))
+			},
+			Entry("matching capacity", "ready", int32(1), true),
+			Entry("incomplete capacity", "not-ready", int32(0), false),
+		)
 
 		It("should finalize Ready after provisioning and live worker readiness", func() {
 			instance := &v1alpha1.ClusterOrder{
@@ -2337,35 +2479,149 @@ var _ = Describe("ClusterOrder Controller", func() {
 		})
 	})
 
-	Context("VIP endpoint reconciliation", func() {
-		It("copies VIP annotations to status", func() {
+	Context("ClusterOrder endpoint discovery", func() {
+		It("selects the shared endpoint lifecycle from the resolved template capability", func() {
+			standard := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID:                     standardCaaSTemplateID,
+				SupportsAutomaticCaaSEndpoints: true,
+			}}
+			maas := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID:                     maasCaaSTemplateID,
+				SupportsAutomaticCaaSEndpoints: true,
+			}}
+			customCaaS := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID:                     "provider.templates.custom_caas",
+				SupportsAutomaticCaaSEndpoints: true,
+			}}
+			ci := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID: "osac.templates.ocp_ci_small",
+			}}
+			unqualifiedCI := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID: "ocp_ci_small",
+			}}
+			nico := &v1alpha1.ClusterOrder{Spec: v1alpha1.ClusterOrderSpec{
+				TemplateID: "osac.templates.ocp_4_20_small_nico",
+			}}
+
+			Expect(clusterOrderUsesEndpointLifecycle(standard)).To(BeTrue())
+			Expect(clusterOrderUsesEndpointLifecycle(maas)).To(BeTrue())
+			Expect(clusterOrderUsesEndpointLifecycle(customCaaS)).To(BeTrue())
+			Expect(clusterOrderUsesEndpointLifecycle(ci)).To(BeFalse())
+			Expect(clusterOrderUsesEndpointLifecycle(unqualifiedCI)).To(BeFalse())
+			Expect(clusterOrderUsesEndpointLifecycle(nico)).To(BeFalse())
+
+			Expect(clusterOrderUsesAutomaticEndpointLifecycle(standard, true)).To(BeTrue())
+			Expect(clusterOrderUsesAutomaticEndpointLifecycle(maas, true)).To(BeTrue())
+			Expect(clusterOrderUsesAutomaticEndpointLifecycle(standard, false)).To(BeFalse(),
+				"legacy CaaS orders without automatic ExternalIP ownership keep annotation endpoints")
+			Expect(clusterOrderUsesAutomaticEndpointLifecycle(ci, true)).To(BeFalse())
+		})
+
+		It("keeps annotation endpoint discovery for legacy templates", func() {
 			instance := &v1alpha1.ClusterOrder{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-vip",
-					Namespace: "default",
-					Annotations: map[string]string{
-						"osac.openshift.io/api-endpoint":     "10.0.1.240",
-						"osac.openshift.io/ingress-endpoint": "10.0.1.241",
-					},
-				},
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+					osacAPIEndpointAnnotation:     "10.0.1.240",
+					osacIngressEndpointAnnotation: "10.0.1.241",
+				}},
 			}
 
 			reconcileVIPEndpoints(instance)
+
 			Expect(instance.Status.ApiEndpoint).To(Equal("10.0.1.240"))
 			Expect(instance.Status.IngressEndpoint).To(Equal("10.0.1.241"))
 		})
 
-		It("does nothing when annotations are absent", func() {
-			instance := &v1alpha1.ClusterOrder{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-no-vip",
-					Namespace: "default",
+		It("gates API attachments on management readiness for CaaS templates and wrappers", func() {
+			standard := &v1alpha1.ClusterOrder{
+				Spec: v1alpha1.ClusterOrderSpec{
+					TemplateID:                     standardCaaSTemplateID,
+					SupportsAutomaticCaaSEndpoints: true,
 				},
+				Status: v1alpha1.ClusterOrderStatus{ApiEndpoint: "192.0.2.10"},
+			}
+			Expect(clusterAPIEndpointAvailableForAttachment(standard)).To(BeFalse())
+			standard.SetStatusCondition(string(v1alpha1.ClusterOrderConditionManagementPublicationReady),
+				metav1.ConditionTrue, "", endpointReasonAsExpected)
+			Expect(clusterAPIEndpointAvailableForAttachment(standard)).To(BeTrue())
+
+			maas := &v1alpha1.ClusterOrder{
+				Spec: v1alpha1.ClusterOrderSpec{
+					TemplateID:                     maasCaaSTemplateID,
+					SupportsAutomaticCaaSEndpoints: true,
+				},
+				Status: v1alpha1.ClusterOrderStatus{ApiEndpoint: "192.0.2.12"},
+			}
+			Expect(clusterAPIEndpointAvailableForAttachment(maas)).To(BeFalse())
+			maas.SetStatusCondition(string(v1alpha1.ClusterOrderConditionManagementPublicationReady),
+				metav1.ConditionTrue, "", endpointReasonAsExpected)
+			Expect(clusterAPIEndpointAvailableForAttachment(maas)).To(BeTrue())
+
+			ci := &v1alpha1.ClusterOrder{Status: v1alpha1.ClusterOrderStatus{ApiEndpoint: "192.0.2.11"}}
+			Expect(clusterAPIEndpointAvailableForAttachment(ci)).To(BeTrue())
+		})
+
+		It("accepts one API Service IPv4 VIP with the configured frontend port", func() {
+			service := &corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Type:  corev1.ServiceTypeLoadBalancer,
+					Ports: []corev1.ServicePort{{Name: "https", Port: 6443}},
+				},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+				}},
 			}
 
-			reconcileVIPEndpoints(instance)
-			Expect(instance.Status.ApiEndpoint).To(BeEmpty())
-			Expect(instance.Status.IngressEndpoint).To(BeEmpty())
+			address, port, check := managementAPIVIP(service, 6443)
+			Expect(address.String()).To(Equal("192.0.2.10"))
+			Expect(port).To(Equal(int32(6443)))
+			Expect(check.ready).To(BeTrue())
+		})
+
+		It("does not accept a hostname as an API VIP", func() {
+			service := &corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Type:  corev1.ServiceTypeLoadBalancer,
+					Ports: []corev1.ServicePort{{Name: "https", Port: 6443}},
+				},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{Hostname: "api.example.test"}},
+				}},
+			}
+
+			address, port, check := managementAPIVIP(service, 6443)
+			Expect(address.IsValid()).To(BeFalse())
+			Expect(port).To(BeZero())
+			Expect(check.ready).To(BeFalse())
+			Expect(check.reason).To(Equal(managementPublicationPending))
+		})
+
+		It("fails when the API Service frontend port differs from the controlPlaneEndpoint", func() {
+			service := &corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Type:  corev1.ServiceTypeLoadBalancer,
+					Ports: []corev1.ServicePort{{Name: "https", Port: 6443}},
+				},
+				Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}},
+				}},
+			}
+
+			_, _, check := managementAPIVIP(service, 7443)
+			Expect(check.ready).To(BeFalse())
+			Expect(check.reason).To(Equal(managementPublicationFailed))
+		})
+
+		It("reports provider networking disabled without creating endpoint jobs", func() {
+			instance := &v1alpha1.ClusterOrder{}
+			reconciler := &ClusterOrderReconciler{}
+
+			Expect(reconciler.reconcileClusterEndpointLifecycle(ctx, instance, nil, true)).To(Succeed())
+			condition := apimeta.FindStatusCondition(instance.Status.Conditions,
+				string(v1alpha1.ClusterOrderConditionEndpointsReady))
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+			Expect(condition.Reason).To(Equal(endpointReasonProvisioningDisabled))
+			Expect(instance.Status.Jobs).To(BeEmpty())
 		})
 	})
 
@@ -2511,6 +2767,151 @@ var _ = Describe("ClusterOrder phase transition time", func() {
 
 		Expect(instance.Status.PhaseTransitionTime.Time).To(Equal(stamped.Time))
 	})
+})
+
+var _ = Describe("current management-cluster readiness", func() {
+	currentControlPlane := func() (*hypershiftv1beta1.HostedCluster, *hypershiftv1beta1.HostedControlPlane) {
+		hc := &hypershiftv1beta1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
+		hc.Status.Conditions = []metav1.Condition{
+			{Type: string(hypershiftv1beta1.HostedClusterAvailable), Status: metav1.ConditionTrue, ObservedGeneration: 3},
+			{Type: string(hypershiftv1beta1.HostedClusterDegraded), Status: metav1.ConditionFalse, ObservedGeneration: 3},
+			{Type: string(hypershiftv1beta1.ClusterVersionSucceeding), Status: metav1.ConditionTrue, ObservedGeneration: 3},
+			{Type: string(hypershiftv1beta1.ClusterVersionProgressing), Status: metav1.ConditionFalse, ObservedGeneration: 3},
+		}
+		hc.Status.Version = &hypershiftv1beta1.ClusterVersionStatus{
+			ObservedGeneration: 3,
+			Desired:            configv1.Release{Version: "4.18.0"},
+			History: []configv1.UpdateHistory{{
+				Version: "4.18.0", State: configv1.CompletedUpdate,
+			}},
+		}
+		hc.Status.ControlPlaneVersion = hypershiftv1beta1.ControlPlaneVersionStatus{
+			ObservedGeneration: 3,
+			Desired:            configv1.Release{Version: "4.18.0"},
+			History: []hypershiftv1beta1.ControlPlaneUpdateHistory{{
+				Version: "4.18.0", State: configv1.CompletedUpdate,
+			}},
+		}
+		return hc, &hypershiftv1beta1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Generation: 3},
+		}
+	}
+
+	controlPlaneAvailable := func(hc *hypershiftv1beta1.HostedCluster,
+		hcp *hypershiftv1beta1.HostedControlPlane) bool {
+		remote := privatev1.Cluster_builder{Status: privatev1.ClusterStatus_builder{}.Build()}.Build()
+		setControlPlaneAvailable(remote, hc, hcp)
+		return findClusterCondition(remote,
+			privatev1.ClusterConditionType_CLUSTER_CONDITION_TYPE_CONTROL_PLANE_AVAILABLE).GetStatus() ==
+			privatev1.ConditionStatus_CONDITION_STATUS_TRUE
+	}
+
+	It("accepts current control-plane health and matching completed histories", func() {
+		hc, hcp := currentControlPlane()
+		Expect(controlPlaneAvailable(hc, hcp)).To(BeTrue())
+	})
+
+	It("uses each version status's owning freshness domain", func() {
+		hc, hcp := currentControlPlane()
+		hc.Generation = 4
+		for i := range hc.Status.Conditions {
+			hc.Status.Conditions[i].ObservedGeneration = 4
+		}
+		hc.Status.Version.ObservedGeneration = 1
+		Expect(controlPlaneAvailable(hc, hcp)).To(BeTrue())
+	})
+
+	It("rejects control-plane readiness when the HostedControlPlane is missing", func() {
+		hc, _ := currentControlPlane()
+		Expect(controlPlaneAvailable(hc, nil)).To(BeFalse())
+	})
+
+	DescribeTable("rejects a missing, stale, or partial control-plane signal",
+		func(change func(*hypershiftv1beta1.HostedCluster)) {
+			hc, hcp := currentControlPlane()
+			change(hc)
+			Expect(controlPlaneAvailable(hc, hcp)).To(BeFalse())
+		},
+		Entry("Available is absent", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions = hc.Status.Conditions[1:]
+		}),
+		Entry("Available is false", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions[0].Status = metav1.ConditionFalse
+		}),
+		Entry("Degraded is true", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions[1].Status = metav1.ConditionTrue
+		}),
+		Entry("ClusterVersionSucceeding is false", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions[2].Status = metav1.ConditionFalse
+		}),
+		Entry("ClusterVersionProgressing is true", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions[3].Status = metav1.ConditionTrue
+		}),
+		Entry("control-plane history is partial", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.ControlPlaneVersion.History[0].State = configv1.PartialUpdate
+		}),
+		Entry("guest history is partial", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Version.History[0].State = configv1.PartialUpdate
+		}),
+		Entry("newest histories report different versions", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.ControlPlaneVersion.History[0].Version = "4.19.0"
+		}),
+		Entry("a required condition is stale", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.Conditions[0].ObservedGeneration = 2
+		}),
+		Entry("control-plane version status is stale", func(hc *hypershiftv1beta1.HostedCluster) {
+			hc.Status.ControlPlaneVersion.ObservedGeneration = 2
+		}),
+	)
+
+	currentReadyPool := func(nodeSet string, replicas int32) hypershiftv1beta1.NodePool {
+		pool := readyClusterOrderNodePool(nodeSet, replicas)
+		pool.Generation = 2
+		pool.Status.Version = "4.18.0"
+		pool.Status.Conditions = []hypershiftv1beta1.NodePoolCondition{
+			{Type: hypershiftv1beta1.NodePoolReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 2},
+			{Type: hypershiftv1beta1.NodePoolAllMachinesReadyConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 2},
+			{Type: hypershiftv1beta1.NodePoolUpdatingVersionConditionType, Status: corev1.ConditionFalse, ObservedGeneration: 2},
+		}
+		return pool
+	}
+	workerRequests := func() []v1alpha1.NodeRequest {
+		return []v1alpha1.NodeRequest{{
+			NodeSet: "compute", NumberOfNodes: 2,
+			BareMetal: &v1alpha1.BareMetalNodeSpec{InstanceType: "compute"},
+		}}
+	}
+
+	It("accepts current worker health, version, and capacity", func() {
+		Expect(nodePoolsMatchRequests(workerRequests(),
+			[]hypershiftv1beta1.NodePool{currentReadyPool("compute", 2)})).To(BeTrue())
+	})
+
+	DescribeTable("rejects a missing, stale, or updating worker signal",
+		func(change func(*hypershiftv1beta1.NodePool)) {
+			pool := currentReadyPool("compute", 2)
+			change(&pool)
+			Expect(nodePoolsMatchRequests(workerRequests(), []hypershiftv1beta1.NodePool{pool})).To(BeFalse())
+		},
+		Entry("status version is empty", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Version = ""
+		}),
+		Entry("UpdatingVersion is true", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Conditions[2].Status = corev1.ConditionTrue
+		}),
+		Entry("Ready is false", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Conditions[0].Status = corev1.ConditionFalse
+		}),
+		Entry("AllMachinesReady is false", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Conditions[1].Status = corev1.ConditionFalse
+		}),
+		Entry("a required condition is stale", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Conditions[0].ObservedGeneration = 1
+		}),
+		Entry("observed replicas do not match the request", func(pool *hypershiftv1beta1.NodePool) {
+			pool.Status.Replicas = 1
+		}),
+	)
 })
 
 // extraVarsCaptureProvider records the extra variables supplied at launch.
