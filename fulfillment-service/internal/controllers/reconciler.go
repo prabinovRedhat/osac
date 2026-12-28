@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"sync"
 	"time"
@@ -39,6 +40,21 @@ import (
 
 // ReconcilerFunction is a function that receives the current state of an object and reconciles it.
 type ReconcilerFunction[O dao.Object] func(ctx context.Context, object O) error
+
+type fallbackSnapshotContextKey struct{}
+
+// ContextWithFallbackSnapshot marks a context as reconciling the event payload
+// because the fresh object read failed.
+func ContextWithFallbackSnapshot(parent context.Context) context.Context {
+	return context.WithValue(parent, fallbackSnapshotContextKey{}, true)
+}
+
+// UsingFallbackSnapshot reports whether the context is marked as a fallback
+// snapshot reconcile.
+func UsingFallbackSnapshot(ctx context.Context) bool {
+	value, ok := ctx.Value(fallbackSnapshotContextKey{}).(bool)
+	return ok && value
+}
 
 // RequeueAfter marks an error as retryable and asks the reconciler to retry the
 // object after delay. The delay doubles after each failed retry, up to one
@@ -96,6 +112,9 @@ type scheduledRetry struct {
 }
 
 const maxRequeueDelay = time.Minute
+
+// conflictRetryDelay is the initial delay before retrying a reconciliation that failed with an update conflict.
+const conflictRetryDelay = time.Second
 
 // ReconcilerBuilder contains the data and logic needed to create a controller. Don't create instances f this directly,
 // use the NewReconciler function instead.
@@ -515,6 +534,10 @@ func (c *Reconciler[O]) getObject(ctx context.Context, id string) (result O, err
 }
 
 // Start starts the controller. To stop it cancel the context.
+//
+// Each reconciliation starts from a fresh read, and retries use a copy taken before the function ran. Conflicts
+// (Aborted) without their own retry interval are retried after conflictRetryDelay with exponential backoff. A
+// conflict-only failure logs at DEBUG until the backoff is capped, then at WARN; anything else logs at ERROR.
 func (c *Reconciler[O]) Start(ctx context.Context) error {
 	defer c.stopRetries()
 
@@ -538,8 +561,10 @@ func (c *Reconciler[O]) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return context.Canceled
 		case object := <-c.objectChannel:
+			functionCtx := ctx
 			fresh, err := c.getObject(ctx, object.GetId())
 			if grpcstatus.Code(err) == grpccodes.NotFound {
+				c.cancelRetry(object.GetId())
 				continue
 			}
 			if err != nil {
@@ -551,23 +576,56 @@ func (c *Reconciler[O]) Start(ctx context.Context) error {
 					slog.Any("error", err),
 				)
 				fresh = object
+				functionCtx = ContextWithFallbackSnapshot(ctx)
 			}
 			c.logger.DebugContext(ctx, "Reconciling object",
 				slog.String("id", fresh.GetId()),
 			)
-			err = c.function(ctx, fresh)
+			snapshot := proto.Clone(fresh).(O)
+			err = c.function(functionCtx, fresh)
 			if err != nil {
-				c.logger.ErrorContext(
-					ctx,
-					"Reconciliation failed",
-					slog.Any("error", err),
-				)
-				c.requeue(ctx, fresh, err)
+				conflict := !IsRequeueable(err) && IsConflict(err)
+				if conflict && isOnlyConflict(err) {
+					level := c.conflictLogLevel(snapshot.GetId())
+					message := "Reconciliation conflicted with a concurrent update, will retry"
+					if level >= slog.LevelWarn {
+						message = "Reconciliation keeps conflicting with concurrent updates, will retry"
+					}
+					c.logger.Log(
+						ctx,
+						level,
+						message,
+						slog.String("id", snapshot.GetId()),
+						slog.Any("error", err),
+					)
+				} else {
+					c.logger.ErrorContext(
+						ctx,
+						"Reconciliation failed",
+						slog.String("id", snapshot.GetId()),
+						slog.Any("error", err),
+					)
+				}
+				if conflict {
+					err = RequeueAfter(err, conflictRetryDelay)
+				}
+				c.requeue(ctx, snapshot, err)
 			} else {
 				c.cancelRetry(fresh.GetId())
 			}
 		}
 	}
+}
+
+// conflictLogLevel returns DEBUG while the retry of the object is still backing off, and WARN once it is capped.
+func (c *Reconciler[O]) conflictLogLevel(id string) slog.Level {
+	c.retryMu.Lock()
+	attempt := c.retryAttempts[id]
+	c.retryMu.Unlock()
+	if requeueDelay(conflictRetryDelay, attempt) >= maxRequeueDelay {
+		return slog.LevelWarn
+	}
+	return slog.LevelDebug
 }
 
 func (c *Reconciler[O]) requeue(ctx context.Context, object O, err error) {
@@ -736,22 +794,41 @@ func (c *Reconciler[O]) watchEvents(ctx context.Context) error {
 }
 
 func (c *Reconciler[O]) syncObjects(ctx context.Context) error {
-	type requestIface interface {
-	}
 	type responseIface interface {
 		GetItems() []O
 	}
-	requestMsg := proto.Clone(c.listRequest).(requestIface)
-	responseMsg := proto.Clone(c.listResponse).(responseIface)
-	err := c.grpcClient.Invoke(ctx, c.listMethod, requestMsg, responseMsg)
-	if err != nil {
-		return err
+	// The server caps the page size, so walk all the pages using the offset of the request and the total of the
+	// response. List methods without those fields are invoked once.
+	requestMsg := proto.Clone(c.listRequest)
+	offsetField := requestMsg.ProtoReflect().Descriptor().Fields().ByName("offset")
+	totalField := c.listResponse.ProtoReflect().Descriptor().Fields().ByName("total")
+	paged := offsetField != nil && offsetField.Kind() == protoreflect.Int32Kind &&
+		totalField != nil && totalField.Kind() == protoreflect.Int32Kind
+	var offset int64
+	for {
+		if paged {
+			if offset > math.MaxInt32 {
+				return fmt.Errorf("list offset %d exceeds the maximum supported", offset)
+			}
+			requestMsg.ProtoReflect().Set(offsetField, protoreflect.ValueOfInt32(int32(offset)))
+		}
+		responseMsg := proto.Clone(c.listResponse)
+		err := c.grpcClient.Invoke(ctx, c.listMethod, requestMsg, responseMsg)
+		if err != nil {
+			return err
+		}
+		items := responseMsg.(responseIface).GetItems()
+		for _, item := range items {
+			c.objectChannel <- item
+		}
+		if !paged || len(items) == 0 {
+			return nil
+		}
+		offset += int64(len(items))
+		if offset >= responseMsg.ProtoReflect().Get(totalField).Int() {
+			return nil
+		}
 	}
-	items := responseMsg.GetItems()
-	for _, item := range items {
-		c.objectChannel <- item
-	}
-	return nil
 }
 
 func (c *Reconciler[O]) reportHealth(ctx context.Context, status healthv1.HealthCheckResponse_ServingStatus) {

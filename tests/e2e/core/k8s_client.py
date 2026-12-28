@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from tests.e2e.core.runner import run, run_unchecked
+from tests.e2e.core.runner import CommandFailed, run, run_unchecked
 
 _CLUSTER_ORDER_NOT_FOUND_RE = re.compile(
     r'Error from server \(NotFound\): clusterorders(?:\.osac\.openshift\.io)? "(?P<name>[^"]+)" not found',
@@ -23,8 +24,12 @@ _RESOURCE_NOT_FOUND_RE = re.compile(
 _RESOURCE_NOT_FOUND_ALIASES = {
     "clusterorder": {"clusterorders", "clusterorders.osac.openshift.io"},
     "infraenv.agent-install.openshift.io": {"infraenvs.agent-install.openshift.io"},
+    "configmap": {"configmaps"},
     "namespace": {"namespaces"},
     "tenant": {"tenants", "tenants.osac.openshift.io"},
+    "csidriver": {"csidrivers", "csidrivers.storage.k8s.io"},
+    "deployment": {"deployments", "deployments.apps"},
+    "daemonset": {"daemonsets", "daemonsets.apps"},
 }
 
 
@@ -43,11 +48,22 @@ def _watch_lines(path: Path) -> list[str]:
     return [line for line in lines if line]
 
 
+def _default_as_system_admin() -> bool:
+    """Whether kubectl should impersonate ``system:admin``.
+
+    E2E labs hand the suite a cluster-admin kubeconfig and impersonate the
+    cluster admin explicitly. A conformance run instead receives a
+    least-privilege service-account kubeconfig that cannot impersonate, so the
+    kubeconfig's own identity must be used.
+    """
+    return os.environ.get("OSAC_CONFORMANCE_TARGET") != "1"
+
+
 class K8sClient:
-    def __init__(self, *, namespace: str, kubeconfig: str | None = None, as_system_admin: bool = True) -> None:
+    def __init__(self, *, namespace: str, kubeconfig: str | None = None, as_system_admin: bool | None = None) -> None:
         self.namespace: str = namespace
         self.kubeconfig: str | None = kubeconfig
-        self.as_system_admin: bool = as_system_admin
+        self.as_system_admin: bool = _default_as_system_admin() if as_system_admin is None else as_system_admin
 
     def _base(self) -> list[str]:
         args: list[str] = ["kubectl"]
@@ -78,6 +94,10 @@ class K8sClient:
             args.extend(["-n", namespace])
         args.extend(["-o", "json"])
         return json.loads(run(*args))
+
+    def list_json_all_namespaces(self, *, resource: str) -> dict[str, Any]:
+        """List a resource across every namespace, for resources whose namespace is a setting."""
+        return json.loads(run(*self._base(), "get", resource, "-A", "-o", "json"))
 
     def get_operator_metrics(self) -> str:
         services = self.list_json(resource="services", namespace=self.namespace).get("items", [])
@@ -194,6 +214,63 @@ class K8sClient:
                         proc.kill()
                         proc.wait(timeout=5)
 
+    @contextlib.contextmanager
+    def watch_phase_transition(self, *, resource: str, name: str) -> Iterator[Callable[[], dict[str, str]]]:
+        """Yield a callable returning one snapshot of recorded phase timestamps.
+
+        Start the watch before the state change: a short STOPPING phase can go
+        by faster than a polling loop observes, but a watch established first
+        always receives the modification that stamps the phase and its
+        transition time. One call reads the watch output once and returns every
+        phase timestamp in that snapshot, so a caller choosing between
+        ``Stopping`` and ``Stopped`` cannot see the two phases from different
+        reads.
+        """
+        with tempfile.TemporaryDirectory() as run_dir:
+            out_path = Path(run_dir) / "watch.out"
+            err_path = Path(run_dir) / "watch.err"
+            with out_path.open("w") as out, err_path.open("w") as err:
+                command = [
+                    *self._base(),
+                    "get",
+                    resource,
+                    name,
+                    "-n",
+                    self.namespace,
+                    "-o",
+                    'jsonpath={.status.phase}:{.status.phaseTransitionTime}{"\\n"}',
+                    "--watch",
+                ]
+                proc = subprocess.Popen(command, stdout=out, stderr=err)
+            try:
+                deadline = time.monotonic() + 30
+                while not _watch_lines(out_path):
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"kubectl watch exited early: {err_path.read_text().strip()}")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"kubectl watch for {resource} {name} produced no output within 30s")
+                    time.sleep(0.2)
+
+                def phase_snapshot() -> dict[str, str]:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"kubectl watch exited early: {err_path.read_text().strip()}")
+                    stamps: dict[str, str] = {}
+                    for line in _watch_lines(out_path):
+                        recorded_phase, _, stamp = line.partition(":")
+                        if recorded_phase and stamp and recorded_phase not in stamps:
+                            stamps[recorded_phase] = stamp
+                    return stamps
+
+                yield phase_snapshot
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
     def get_by_label(self, *, resource: str, label: str, jsonpath: str) -> str:
         return run(*self._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", f"jsonpath={jsonpath}")
 
@@ -219,15 +296,27 @@ class K8sClient:
         output, rc = run_unchecked(*self._base(), *args)
         if rc == 0:
             return False
-        not_found = _RESOURCE_NOT_FOUND_RE.fullmatch(output.strip())
-        expected_resources = _RESOURCE_NOT_FOUND_ALIASES.get(resource, {resource})
-        if (
-            not_found is not None
-            and not_found.group("resource").lower() in expected_resources
-            and not_found.group("name") == name
-        ):
+        if self._is_not_found(output=output, resource=resource, name=name):
             return True
         raise subprocess.CalledProcessError(rc, [*self._base(), *args], output=output, stderr=output)
+
+    def _is_not_found(self, *, output: str, resource: str, name: str) -> bool:
+        """True only for kubectl's NotFound response about this exact object.
+
+        Kubectl reports canonical plural resource names, so the requested alias
+        is resolved before comparing; any other failure text is not absence.
+        """
+        match = _RESOURCE_NOT_FOUND_RE.fullmatch(output.strip())
+        if match is None:
+            return False
+        expected_resources = _RESOURCE_NOT_FOUND_ALIASES.get(resource, {resource})
+        return match.group("resource").lower() in expected_resources and match.group("name") == name
+
+    def is_absent_by_label(self, *, resource: str, label: str) -> bool:
+        """True only when a successful list matches nothing. A kubectl failure raises, so it is never read as gone."""
+        jsonpath = "jsonpath={.items[*].metadata.name}"
+        output: str = run(*self._base(), "get", resource, "-n", self.namespace, "-l", label, "-o", jsonpath)
+        return not output.strip()
 
     def count_by_label_all_namespaces(self, *, resource: str, label: str) -> int:
         output: str = run(*self._base(), "get", resource, "-A", "-l", label, "--no-headers")
@@ -316,6 +405,40 @@ class K8sClient:
         )
         return output if rc == 0 else ""
 
+    def get_condition(self, *, resource: str, name: str, condition_type: str) -> dict[str, Any]:
+        """The status condition of one type, or an empty dict when it is not carried."""
+        conditions: list[dict[str, Any]] = (
+            self.get_json(resource=resource, name=name).get("status", {}).get("conditions", [])
+        )
+        return next((condition for condition in conditions if condition.get("type") == condition_type), {})
+
+    def get_json_optional(self, *, resource: str, name: str, namespace: str | None = None) -> dict[str, Any] | None:
+        """The object, or None when this exact object does not exist.
+
+        ``namespace`` overrides the client's own namespace; a cluster-scoped
+        resource ignores it. Absence is matched strictly, as ``is_absent``
+        does, so an unrelated failure whose text mentions "not found" still
+        raises. Other failures carry the captured output instead of a second
+        read.
+        """
+        target_namespace = self.namespace if namespace is None else namespace
+        args = ("get", resource, name, "-n", target_namespace, "-o", "json")
+        output, rc = self._get(*args, checked=False)
+        if rc == 0:
+            return json.loads(output)
+        if self._is_not_found(output=output, resource=resource, name=name):
+            return None
+        raise CommandFailed(rc, [*self._base(), *args], output, output)
+
+    def get_configmap_json(self, name: str) -> dict[str, Any] | None:
+        """The ConfigMap in the OSAC namespace, or None when it does not exist."""
+        return self.get_json_optional(resource="configmap", name=name)
+
+    def get_status_jobs(self, *, resource: str, name: str) -> list[dict[str, Any]]:
+        """The provider networking jobs the operator recorded on the resource, if any."""
+        jobs: list[dict[str, Any]] | None = self.get_json(resource=resource, name=name).get("status", {}).get("jobs")
+        return list(jobs or [])
+
     def get_virtual_network_name(self, *, uuid: str, checked: bool = True) -> str:
         output, rc = self._get(
             "get",
@@ -335,7 +458,7 @@ class K8sClient:
     def get_subnet_name(self, *, uuid: str, checked: bool = True) -> str:
         output, rc = self._get(
             "get",
-            "subnet",
+            "subnets.osac.openshift.io",
             "-n",
             self.namespace,
             "-l",
@@ -426,11 +549,7 @@ class K8sClient:
     # Storage tier resolution
 
     def get_storage_class_for_tier(
-        self,
-        *,
-        tier_name: str,
-        tenant_name: str | None = None,
-        storage_class_client: K8sClient | None = None,
+        self, *, tier_name: str, tenant_name: str | None = None, storage_class_client: K8sClient | None = None
     ) -> str:
         """Resolve StorageClass name from tier name via Tenant.status.storageClasses or labeled StorageClasses."""
         normalized_tier = tier_name.strip().lower()
@@ -719,7 +838,7 @@ class K8sClient:
     def get_security_group_name(self, *, uuid: str, checked: bool = True) -> str:
         output, rc = self._get(
             "get",
-            "securitygroup",
+            "securitygroups.osac.openshift.io",
             "-n",
             self.namespace,
             "-l",
@@ -829,6 +948,11 @@ class K8sClient:
             if state in states:
                 count += 1
         return count
+
+    def is_bmh_present(self, *, name: str, bmh_namespace: str) -> bool:
+        """Return whether a BareMetalHost exists in the management namespace."""
+        _output, rc = self._get("get", "baremetalhost", name, "-n", bmh_namespace, checked=False)
+        return rc == 0
 
     def get_bmh_hardware_nics(self, *, name: str, bmh_namespace: str) -> list[str]:
         """Return lowercased MAC addresses from BareMetalHost hardware inspection data."""

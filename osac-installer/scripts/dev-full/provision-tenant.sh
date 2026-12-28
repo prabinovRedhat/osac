@@ -50,6 +50,8 @@ warn() { echo "[!] $*" >&2; }
 log "Provisioning tenant '${TENANT}' in namespace '${NS}'..."
 
 PF_PID=""
+FULFILLMENT_PF_PID=""
+FULFILLMENT_PF_LOG=""
 POD_NAME=""
 TOKEN_SECRET_NAME=""
 delete_token_secret() {
@@ -61,6 +63,13 @@ delete_token_secret() {
   fi
 }
 cleanup() {
+  if [[ -n "${FULFILLMENT_PF_PID}" ]]; then
+    kill "${FULFILLMENT_PF_PID}" 2>/dev/null || true
+    wait "${FULFILLMENT_PF_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${FULFILLMENT_PF_LOG}" ]]; then
+    rm -f "${FULFILLMENT_PF_LOG}"
+  fi
   if [[ -n "${POD_NAME}" ]]; then
     kubectl -n "${NS}" delete pod "${POD_NAME}" --ignore-not-found >/dev/null 2>&1 || true
   fi
@@ -163,43 +172,9 @@ else
   exit 1
 fi
 
-# ── 1b. Ensure subnet target namespace(s) for legacy standalone setup ────────────
-# Each Subnet gets its own k8s namespace named after the Subnet CR: the osac-operator
-# ComputeInstance controller creates/looks for the KubeVirt VM in that
-# subnet-target namespace (osac.openshift.io/subnet-target-namespace annotation),
-# NOT in the tenant namespace. In a real environment that namespace is created by
-# subnet provisioning (the cudn_evpn role, which also builds the OVN CUDN). On kind
-# global.networking.provisioningEnabled=false makes subnets reconcile to Ready without any AAP
-# dispatch, so nothing creates the namespace and the VM would have nowhere to live
-# (the CI would hang at Provisioned=False/WaitingForVM). kind VMs use the default
-# pod network + cluster-wide l2bridge binding — no per-namespace CUDN/NAD — so a
-# plain namespace is all that's needed. Create one per onboarded subnet (idempotent).
-#
-# Subnets are scoped to a tenant by the osac.openshift.io/tenant annotation (not a
-# label), and onboarding creates them asynchronously, so poll for the tenant's
-# subnet(s) to appear before ensuring their namespaces.
-subnets_for_tenant() {
-  kubectl -n "${NS}" get subnets -o json 2>/dev/null | python3 -c "
-import json,sys
-for s in json.load(sys.stdin).get('items', []):
-    if s.get('metadata', {}).get('annotations', {}).get('osac.openshift.io/tenant') == '${TENANT}':
-        print(s['metadata']['name'])
-" 2>/dev/null || true
-}
-onboarded_subnets=""
-for _ in $(seq 1 30); do
-  onboarded_subnets=$(subnets_for_tenant)
-  [[ -n "${onboarded_subnets}" ]] && break
-  sleep 2
-done
-if [[ -z "${onboarded_subnets}" ]]; then
-  warn "  no subnet found for tenant '${TENANT}' yet — VM provisioning will hang until its subnet namespace exists"
-else
-  for sn in ${onboarded_subnets}; do
-    kubectl create namespace "${sn}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-    log "  subnet target namespace ready: ${sn}"
-  done
-fi
+# Kind dev-full disables provider networking. The operator places these VMs in
+# the Tenant namespace and uses the default pod network with masquerade, so the
+# tenant bootstrap does not need provider-created Subnet namespaces or CUDNs.
 
 # ── 2 & 3. Keycloak organization + membership ───────────────────────────────────
 # Port-forward Keycloak and drive its admin API to create an enabled organization
@@ -241,6 +216,20 @@ if [[ -z "${org_id}" ]]; then
   exit 1
 fi
 
+forward_fulfillment_roles() {
+  FULFILLMENT_PF_LOG=$(mktemp)
+  kubectl -n "${NS}" port-forward "svc/${INTERNAL_SVC}" ":${INTERNAL_PORT}" >"${FULFILLMENT_PF_LOG}" 2>&1 &
+  FULFILLMENT_PF_PID=$!
+  for _ in $(seq 1 30); do
+    FULFILLMENT_ROLE_PORT=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\).*/\1/p' "${FULFILLMENT_PF_LOG}")
+    [[ -n "${FULFILLMENT_ROLE_PORT}" ]] && return 0
+    kill -0 "${FULFILLMENT_PF_PID}" 2>/dev/null || break
+    sleep 1
+  done
+  warn "Could not forward the private Fulfillment API"
+  return 1
+}
+
 # Add each dev user as an organization member (idempotent).
 IFS=',' read -ra users <<< "${TENANT_USERS}"
 for u in "${users[@]}"; do
@@ -257,7 +246,14 @@ for u in "${users[@]}"; do
   case "${code}" in
     201) log "    member added: ${u}" ;;
     409) log "    member already present: ${u}" ;;
-    *)   warn "    adding member '${u}' returned HTTP ${code}" ;;
+    *)   warn "    adding member '${u}' returned HTTP ${code}"; continue ;;
+  esac
+  case "${u}" in
+    tenant1_admin|tenant2_admin)
+      [[ -n "${FULFILLMENT_PF_PID}" ]] || forward_fulfillment_roles
+      get_fulfillment_service_account_token "${NS}" --cacert "${AUTH_CA_FILE}" | python3 "${SCRIPT_DIR}/../../charts/osac-devstack/files/bind-dev-tenant-admin.py" \
+        "${INTERNAL_SVC}.${NS}.svc.cluster.local" "${INTERNAL_PORT}" "${AUTH_CA_FILE}" "${TENANT}" "${u}" "${uid}" "${FULFILLMENT_ROLE_PORT}"
+      ;;
   esac
 done
 

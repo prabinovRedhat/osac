@@ -30,7 +30,8 @@ const clusterCatalogItem: ClusterCatalogItem = {
     id: 'tpl-openshift-4',
     name: '',
     project: '',
-    shared: false,
+    tenant: 'foo',
+    shared: true,
   },
   published: true,
   templateParameters: {},
@@ -40,10 +41,11 @@ const emptyValues: ClusterWizardValues = {
   catalogItemReference: { name: '', id: '' },
   metadata: { name: '', project: '' },
   spec: {
-    sshPublicKey: provisioningFieldValue(''),
+    sshKey: provisioningFieldValue(''),
     pullSecretSecret: provisioningFieldValue(''),
     versionName: provisioningFieldValue(''),
     nodeSetRows: provisioningFieldValue([]),
+    addOnOperators: provisioningFieldValue([]),
     network: {
       podCidr: provisioningFieldValue(''),
       serviceCidr: provisioningFieldValue(''),
@@ -140,27 +142,6 @@ describe('buildClusterStepSchema', () => {
     });
   });
 
-  it('rejects malformed ssh public key on general step', async () => {
-    const errors = await validateStep('general', {
-      ...emptyValues,
-      catalogItemReference: { name: clusterCatalogItem.title, id: clusterCatalogItem.id },
-      metadata: { name: 'my-cluster', project: '' },
-      spec: {
-        ...emptyValues.spec,
-        pullSecretSecret: provisioningFieldValue('foo'),
-        sshPublicKey: provisioningFieldValue('not-a-key'),
-      },
-    });
-    expect(errors).toEqual({
-      spec: {
-        sshPublicKey: {
-          value:
-            'SSH public key must be in the form "[TYPE] key [[EMAIL]]". Supported types are ssh-rsa, ssh-ed25519, and ecdsa-sha2-nistp256/384/521.',
-        },
-      },
-    });
-  });
-
   it('requires pull secret on general step', async () => {
     const errors = await validateStep('general', {
       ...emptyValues,
@@ -183,7 +164,7 @@ describe('buildClusterStepSchema', () => {
         pullSecretSecret: provisioningFieldValue('foo'),
         versionName: provisioningFieldValue(''),
         nodeSetRows: provisioningFieldValue([
-          { ...row, name: 'workers', hostType: { id: 'acme_1tb', name: 'acme_1tb' }, size: '3' },
+          { ...row, name: 'workers', hostType: { id: 'acme_1tb', name: 'acme_1tb' }, size: 3 },
         ]),
       },
     });
@@ -224,14 +205,14 @@ describe('buildClusterStepSchema', () => {
             ...row,
             name: 'workers',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '0',
+            size: 0,
           },
         ]),
       },
     });
     expect(errors).toEqual({
       spec: {
-        nodeSetRows: { 'value[0]': { size: 'Pool size must be greater than zero' } },
+        nodeSetRows: { 'value[0]': { size: 'Must be greater than zero' } },
       },
     });
   });
@@ -251,14 +232,14 @@ describe('buildClusterStepSchema', () => {
             ...row,
             name: 'workers',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '1.5',
+            size: 1.5,
           },
         ]),
       },
     });
     expect(errors).toEqual({
       spec: {
-        nodeSetRows: { 'value[0]': { size: 'Pool size must be greater than zero' } },
+        nodeSetRows: { 'value[0]': { size: 'Must be a whole number' } },
       },
     });
   });
@@ -279,14 +260,14 @@ describe('buildClusterStepSchema', () => {
             rowId: 'row-1',
             name: 'production',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
+            size: 3,
           },
           {
             ...row,
             rowId: 'row-2',
             name: 'development',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '2',
+            size: 2,
           },
         ]),
       },
@@ -310,14 +291,14 @@ describe('buildClusterStepSchema', () => {
             rowId: 'row-1',
             name: 'production',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
+            size: 3,
           },
           {
             ...row,
             rowId: 'row-2',
             name: 'production',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '2',
+            size: 2,
           },
         ]),
       },
@@ -345,7 +326,7 @@ describe('buildClusterStepSchema', () => {
             ...row,
             name: '',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
+            size: 3,
           },
         ]),
       },
@@ -373,7 +354,7 @@ describe('buildClusterStepSchema', () => {
             ...row,
             name: 'Workers_1',
             hostType: { id: 'acme_1tb', name: 'acme_1tb' },
-            size: '3',
+            size: 3,
           },
         ]),
       },

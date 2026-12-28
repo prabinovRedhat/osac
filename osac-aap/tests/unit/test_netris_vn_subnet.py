@@ -7,6 +7,7 @@ Ansible process against the stateful Netris double in netris_fake.py.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -19,11 +20,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from netris_fake import Netris  # noqa: E402
 from test_netris_role import GOOD_ENV, MANAGER, SUBNET, VN, nc  # noqa: E402
 
+from provisioning_guard_fixture import mock_guard_read  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 ANSIBLE_PLAYBOOK = Path(sys.executable).parent / "ansible-playbook"
 CIDR = "10.20.0.0/16"
 SUBNET_CIDR = "10.20.1.0/24"
 IPAM = {"gateway_ipv4": "10.20.1.1", "physical_ipv4_cidrs": ["10.20.1.8/29", "10.20.1.16/28"]}
+EVPN_IPAM = {
+    "gateway_ipv4": "10.20.1.1",
+    "overlay_ipv4_cidrs": ["10.20.1.0/25", "10.20.1.128/26"],
+    "physical_ipv4_cidrs": ["10.20.1.192/26"],
+    "lb_vip_ipv4_cidrs": [],
+}
+SECONDARY_SERVICES = {"dhcp": "kubernetes", "default_route": False}
 
 
 # ---------------------------------------------------------------------------
@@ -32,15 +42,17 @@ IPAM = {"gateway_ipv4": "10.20.1.1", "physical_ipv4_cidrs": ["10.20.1.8/29", "10
 
 
 def plan_job(network_type=None, ipam=IPAM, cidr=SUBNET_CIDR) -> dict:
+    if network_type == "evpn" and ipam is IPAM:
+        ipam = EVPN_IPAM
     job = {"resource": {"spec": {"ipv4Cidr": cidr}}, "ipam": ipam}
     if network_type:
         job["network_type"] = network_type
     return job
 
 
-def test_evpn_default_mode_keeps_the_gateway_and_no_dhcp() -> None:
+def test_evpn_default_mode_keeps_the_gateway_and_serves_the_physical_range() -> None:
     plan = nc.netris_vnet_plan(plan_job("evpn"), "gateway_ipv4")
-    assert plan == {"error": "", "gateway": "10.20.1.1/24", "dhcp_start": "", "dhcp_end": ""}
+    assert plan == {"error": "", "gateway": "10.20.1.1/24", "dhcp_start": "10.20.1.192", "dhcp_end": "10.20.1.254"}
 
 
 def test_evpn_none_mode_has_no_gateway() -> None:
@@ -48,16 +60,23 @@ def test_evpn_none_mode_has_no_gateway() -> None:
     assert plan == {"error": "", "gateway": "", "dhcp_start": "", "dhcp_end": ""}
 
 
+def test_evpn_rejects_subnets_smaller_than_a_slash_29() -> None:
+    plan = nc.netris_vnet_plan(plan_job("evpn", cidr="10.20.1.0/30"), "gateway_ipv4")
+    assert plan["error"] == "EVPN requires a Subnet prefix of /29 or shorter"
+
+
 def test_evpn_physical_first_mode() -> None:
-    assert nc.netris_vnet_plan(plan_job("evpn"), "physical_first")["gateway"] == "10.20.1.9/24"
-    empty = nc.netris_vnet_plan(plan_job("evpn", {**IPAM, "physical_ipv4_cidrs": []}), "physical_first")
+    plan = nc.netris_vnet_plan(plan_job("evpn"), "physical_first")
+    assert plan["gateway"] == "10.20.1.193/24"
+    assert (plan["dhcp_start"], plan["dhcp_end"]) == ("10.20.1.194", "10.20.1.254")
+    empty = nc.netris_vnet_plan(plan_job("evpn", {**EVPN_IPAM, "physical_ipv4_cidrs": []}), "physical_first")
     assert "physical_ipv4_cidrs" in empty["error"]
 
 
 def test_physical_first_refuses_a_network_or_broadcast_address() -> None:
-    edge = {"gateway_ipv4": "10.20.1.1", "physical_ipv4_cidrs": ["10.20.1.0/32"]}
+    edge = {**EVPN_IPAM, "physical_ipv4_cidrs": ["10.20.1.0/32"]}
     assert nc.netris_vnet_plan(plan_job("evpn", edge), "physical_first")["error"]
-    edge = {"gateway_ipv4": "10.20.1.1", "physical_ipv4_cidrs": ["10.20.1.255/32"]}
+    edge = {**EVPN_IPAM, "physical_ipv4_cidrs": ["10.20.1.255/32"]}
     assert nc.netris_vnet_plan(plan_job("evpn", edge), "physical_first")["error"]
 
 
@@ -83,6 +102,33 @@ def test_dhcp_start_is_after_the_gateway() -> None:
 def test_no_physical_ranges_means_no_dhcp() -> None:
     plan = nc.netris_vnet_plan(plan_job(ipam={"gateway_ipv4": "10.20.1.1", "physical_ipv4_cidrs": []}), "none")
     assert plan["gateway"] == "10.20.1.1/24" and plan["dhcp_start"] == "" and plan["error"] == ""
+
+
+@pytest.mark.parametrize("network_type", ["evpn", None])
+def test_vm_services_without_a_default_route_plan_no_dhcp(network_type) -> None:
+    job = {**plan_job(network_type), "vm_services": SECONDARY_SERVICES}
+    assert nc.netris_vnet_plan(job, "gateway_ipv4") == {"error": "", "gateway": "10.20.1.1/24", "dhcp_start": "", "dhcp_end": ""}
+
+
+@pytest.mark.parametrize("network_type", ["evpn", None])
+def test_vm_services_with_a_default_route_change_nothing(network_type) -> None:
+    job = plan_job(network_type)
+    with_services = {**job, "vm_services": {"dhcp": "kubernetes", "default_route": True}}
+    assert nc.netris_vnet_plan(with_services, "gateway_ipv4") == nc.netris_vnet_plan(job, "gateway_ipv4")
+
+
+def test_dhcp_off_drops_the_range_and_keeps_nested_dhcp_metadata() -> None:
+    plan = nc.netris_vnet_plan({**plan_job("evpn"), "vm_services": SECONDARY_SERVICES}, "gateway_ipv4")
+    nested = {"start": "10.20.1.192", "end": "10.20.1.254", "optionSet": {"id": 1}}
+    gateway = {"id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": True, "dhcp": nested}
+    update = nc.netris_vnet_gateway_update({"id": 401, "gateways": [gateway]}, plan)
+    assert update == {"matches": False, "body": {"id": 401, "gateways": [{**gateway, "dhcpEnabled": False}]}}
+
+
+@pytest.mark.parametrize("services", [None, [], "none", {}, {"dhcp": "none"}, {"dhcp": "kubernetes", "default_route": "false"}])
+def test_malformed_vm_services_are_an_error(services) -> None:
+    plan = nc.netris_vnet_plan({**plan_job("evpn"), "vm_services": services}, "gateway_ipv4")
+    assert plan["error"] == "vm_services.default_route must be true or false"
 
 
 @pytest.mark.parametrize(
@@ -176,7 +222,7 @@ def subnet_job(task: str, network_type: str | None = None, l3_vni: int | None = 
         "manager": MANAGER, "task": task,
         "resource": snap("Subnet", SUBNET, {"ipv4Cidr": SUBNET_CIDR}),
         "virtual_network": snap("VirtualNetwork", VN, {"ipv4Cidr": CIDR}, {"l3Vni": l3_vni} if l3_vni else {}),
-        "ipam": IPAM if ipam is None else ipam,
+        "ipam": (EVPN_IPAM if network_type == "evpn" else IPAM) if ipam is None else ipam,
     }
     if network_type:
         job["network_type"] = network_type
@@ -193,9 +239,10 @@ def netris():
 
 def run(tmp_path: Path, server: Netris, job: dict) -> tuple[int, dict]:
     extra = tmp_path / "extravars.json"
-    extra.write_text(json.dumps({"osac_job_vars": job}))
     environ = {k: v for k, v in os.environ.items() if not k.startswith("NETRIS_")}
     environ.update(GOOD_ENV)
+    environ.pop("KUBECONFIG", None)
+    environ.pop("K8S_AUTH_KUBECONFIG", None)
     environ.update({
         "NETRIS_CONTROLLER_URL": server.url,
         "NETRIS_VALIDATE_CERTS": "false",
@@ -204,7 +251,12 @@ def run(tmp_path: Path, server: Netris, job: dict) -> tuple[int, dict]:
         "ANSIBLE_LOCALHOST_WARNING": "False",
         "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
         "ANSIBLE_PYTHON_INTERPRETER": sys.executable,
+        "OSAC_LAUNCH_EXTRA_VARS_PATH": str(extra),
     })
+    job = mock_guard_read(tmp_path, copy.deepcopy(job), environ)
+    if job["task"].startswith(("delete_", "detach_", "release_")):
+        environ["OSAC_TEST_SKIP_GUARD_READ"] = "1"
+    extra.write_text(json.dumps({"osac_job_vars": job}))
     proc = subprocess.run(
         [str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", "playbook_osac_network_task.yml", "-e", f"@{extra}"],
         cwd=ROOT, env=environ, capture_output=True, text=True, timeout=300,
@@ -222,7 +274,7 @@ def ok(rc: int, stats: dict) -> dict:
 def err(rc: int, stats: dict, retryable: bool) -> str:
     assert rc != 0 and "osac_result" not in stats
     assert stats["osac_error"]["retryable"] is retryable, stats
-    assert "pw-not-a-secret" not in stats["osac_error"]["message"]
+    assert GOOD_ENV["NETRIS_PASSWORD"] not in stats["osac_error"]["message"]
     return stats["osac_error"]["message"]
 
 
@@ -310,7 +362,8 @@ def test_create_subnet_with_network_type_returns_the_segment(tmp_path, netris) -
     assert ipam["name"] == f"osac-sn-{SUBNET}" and ipam["prefix"] == SUBNET_CIDR and ipam["purpose"] == "common"
     vnet = netris.state["vnets"][0]
     assert vnet["name"] == f"osac-sn-{SUBNET}" and vnet["vpc"] == {"id": 101}
-    assert vnet["gateways"] == [{"prefix": "10.20.1.1/24"}]
+    assert vnet["gateways"] == [{"prefix": "10.20.1.1/24", "dhcpEnabled": True,
+                                 "dhcpStartIp": "10.20.1.192", "dhcpEndIp": "10.20.1.254"}]
 
 
 def test_create_subnet_rerun_makes_no_write(tmp_path, netris) -> None:
@@ -336,16 +389,56 @@ def test_create_subnet_without_physical_ranges_has_no_dhcp(tmp_path, netris) -> 
     assert netris.state["vnets"][0]["gateways"] == [{"prefix": "10.20.1.1/24"}]
 
 
-def test_create_subnet_updates_a_drifted_gateway(tmp_path, netris) -> None:
+def test_create_subnet_repairs_an_evpn_dhcp_pool(tmp_path, netris) -> None:
     prepare_vn(tmp_path, netris)
     ok(*run(tmp_path, netris, subnet_job("create_subnet", "evpn")))
-    netris.state["vnets"][0]["gateways"] = [{"id": 7, "prefix": "10.20.1.9/24", "dhcpEnabled": True}]
+    netris.state["vnets"][0]["gateways"] = [{
+        "id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": True,
+        "dhcpStartIp": "10.20.1.3", "dhcpEndIp": "10.20.1.127",
+    }]
     netris.calls.clear()
+    result = ok(*run(tmp_path, netris, subnet_job("create_subnet", "evpn")))
+    assert result == {"network_segment": {"type": "evpn", "l2_vni": 10101}}
+    assert netris.state["vnets"][0]["gateways"] == [{
+        "id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": True,
+        "dhcpStartIp": "10.20.1.192", "dhcpEndIp": "10.20.1.254",
+    }]
+    assert len(netris.writes()) == 1
+
+
+def test_create_subnet_rerun_enables_a_missing_evpn_dhcp_pool(tmp_path, netris) -> None:
+    prepare_vn(tmp_path, netris)
     ok(*run(tmp_path, netris, subnet_job("create_subnet", "evpn")))
-    assert [m for m, _ in netris.writes()] == ["PUT"]
-    gateway = netris.state["vnets"][0]["gateways"][0]
-    # the gateway is corrected; the DHCP of a network-typed Subnet is left as it is
-    assert gateway["id"] == 7 and gateway["prefix"] == "10.20.1.1/24" and gateway["dhcpEnabled"] is True
+    netris.state["vnets"][0]["gateways"] = [{"id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": False}]
+    netris.calls.clear()
+    result = ok(*run(tmp_path, netris, subnet_job("create_subnet", "evpn")))
+    assert result == {"network_segment": {"type": "evpn", "l2_vni": 10101}}
+    assert netris.state["vnets"][0]["gateways"] == [{
+        "id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": True,
+        "dhcpStartIp": "10.20.1.192", "dhcpEndIp": "10.20.1.254",
+    }]
+    assert len(netris.writes()) == 1
+
+
+def test_create_subnet_without_a_default_route_has_no_dhcp_and_a_rerun_turns_it_off(tmp_path, netris) -> None:
+    prepare_vn(tmp_path, netris)
+    job = {**subnet_job("create_subnet", "evpn"), "vm_services": SECONDARY_SERVICES}
+    segment = {"network_segment": {"type": "evpn", "l2_vni": 10101}}
+    assert ok(*run(tmp_path, netris, job)) == segment
+    assert netris.state["vnets"][0]["gateways"] == [{"prefix": "10.20.1.1/24"}]
+
+    netris.state["vnets"][0]["gateways"] = [{
+        "id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": True,
+        "dhcpStartIp": "10.20.1.192", "dhcpEndIp": "10.20.1.254",
+    }]
+    netris.calls.clear()
+    assert ok(*run(tmp_path, netris, job)) == segment
+    assert netris.state["vnets"][0]["gateways"] == [{"id": 7, "prefix": "10.20.1.1/24", "dhcpEnabled": False}]
+    assert len(netris.writes()) == 1
+
+    netris.calls.clear()
+    assert ok(*run(tmp_path, netris, job)) == segment
+    assert netris.writes() == []
 
 
 def test_create_subnet_l3_vni_mismatch_is_final(tmp_path, netris) -> None:

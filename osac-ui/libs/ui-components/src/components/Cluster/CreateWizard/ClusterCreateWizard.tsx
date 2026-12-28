@@ -3,15 +3,15 @@ import { useNavigate } from 'react-router-dom';
 import { PageSection, PageSectionTypes, Wizard, WizardStep } from '@patternfly/react-core';
 import { Formik } from 'formik';
 
-import { ClusterCatalogItem, ClusterCatalogItems } from '@osac/types';
-import { useGetResource } from '@osac/ui-components/api/use-resource';
-import { useProvisionCluster } from '@osac/ui-components/api/v1/cluster';
+import { ClusterCatalogItem, ClusterCatalogItems, Clusters } from '@osac/types';
+import { useCreateResource } from '@osac/ui-components/api/use-resource';
 import { FieldValidationProvider } from '@osac/ui-components/components/Form/FieldValidationContext';
 import LeaveFormConfirmation from '@osac/ui-components/components/Form/LeaveFormConfirmation';
 import { CatalogStep } from '@osac/ui-components/components/ProvisioningWizard/CatalogStep';
 import { OSACWizardFooter } from '@osac/ui-components/components/Wizard/OSACWizardFooter';
 import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
 
+import ClusterAddOnOperatorsStep from './ClusterAddOnOperatorsStep';
 import ClusterConfigurationStep from './ClusterConfigurationStep';
 import ClusterGeneralStep from './ClusterGeneralStep';
 import { ClusterNetworkingStep } from './ClusterNetworkingStep';
@@ -21,47 +21,74 @@ import { buildClusterCreatePayload } from './payload';
 import { type ClusterWizardStepId, buildClusterStepSchema } from './schemas';
 
 interface Props {
-  initialCatalogItemId?: string;
+  /** Catalog item snapshot for a catalog-origin launch; omit for list-origin creation. */
+  catalogItem?: ClusterCatalogItem;
   onClosed: () => void;
 }
 
-const ClusterCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
+const ClusterCreateWizard = ({ catalogItem, onClosed }: Props) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const provision = useProvisionCluster();
-  const catalogItemQuery = useGetResource(
-    ClusterCatalogItems,
-    { id: initialCatalogItemId ?? '' },
-    { enabled: Boolean(initialCatalogItemId) },
+  const provision = useCreateResource(Clusters);
+  const [selectedCatalogItem, setSelectedCatalogItem] = useState(catalogItem);
+  const includeCatalogStep = !catalogItem;
+  const [activeStep, setActiveStep] = useState<ClusterWizardStepId>(
+    includeCatalogStep ? 'catalog' : 'general',
   );
-  const [activeStep, setActiveStep] = useState<ClusterWizardStepId>('catalog');
   const [validationAlert, setValidationAlert] = useState(false);
-  const steps = ['catalog', 'general', 'configuration', 'networking', 'review'] as const;
+  const [submissionError, setSubmissionError] = useState<Error>();
+  const { reset } = provision;
+  const resetSubmitError = useCallback(() => {
+    reset();
+    setSubmissionError(undefined);
+  }, [reset]);
+  const steps: ClusterWizardStepId[] = [
+    ...(includeCatalogStep ? (['catalog'] as const) : []),
+    'general',
+    'configuration',
+    'networking',
+    'addOnOperators',
+    'review',
+  ];
   const stepLabels: Record<ClusterWizardStepId, string> = {
     catalog: t('Catalog item'),
     general: t('General'),
     configuration: t('Configuration'),
     networking: t('Networking'),
+    addOnOperators: t('Add-on operators'),
     review: t('Review'),
   };
 
   const handleSubmit = useCallback(
     async (values: ClusterWizardValues) => {
+      setSubmissionError(undefined);
+      const policy = selectedCatalogItem?.fields?.addOnOperators?.behavior;
+      if (
+        policy?.case === 'editable' &&
+        (policy.value.defaultValue?.items.length ?? 0) > 0 &&
+        values.spec.addOnOperators.value.length === 0
+      ) {
+        const message = t(
+          'This empty operator selection cannot be applied yet. Restore an operator to create this cluster.',
+        );
+        setSubmissionError(new Error(message));
+        return;
+      }
       try {
-        const created = await provision.mutateAsync(buildClusterCreatePayload(values));
-        if (created?.id) {
-          navigate(`/clusters/${created.id}`);
+        const created = await provision.mutateAsync({ object: buildClusterCreatePayload(values) });
+        if (created.object?.id) {
+          navigate(`/clusters/${created.object.id}`);
         }
       } catch {
-        // Surfaced via provision.error in the footer; nothing further to do here.
+        // Surfaced via provision.error in the Review footer.
       }
     },
-    [navigate, provision],
+    [navigate, provision, selectedCatalogItem, t],
   );
 
   const initialValues = useMemo(
-    () => getInitialFormValues(catalogItemQuery.data?.object),
-    [catalogItemQuery.data?.object],
+    () => getInitialFormValues(selectedCatalogItem),
+    [selectedCatalogItem],
   );
 
   const schema = useMemo(() => buildClusterStepSchema(activeStep, t), [activeStep, t]);
@@ -77,7 +104,6 @@ const ClusterCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
       enableReinitialize
       validationSchema={schema}
       onSubmit={handleSubmit}
-      validateOnChange={false}
     >
       <FieldValidationProvider showErrors={validationAlert}>
         <LeaveFormConfirmation />
@@ -92,23 +118,24 @@ const ClusterCreateWizard = ({ initialCatalogItemId, onClosed }: Props) => {
               <OSACWizardFooter
                 onCancel={onClosed}
                 stepHasErrors={stepHasErrors}
-                error={provision.error}
-                onErrorReset={provision.reset}
+                error={submissionError ?? provision.error}
+                onErrorReset={resetSubmitError}
               />
             }
           >
             {steps.map((step) => (
               <WizardStep key={step} id={step} name={stepLabels[step]}>
-                {step === 'catalog' && (
+                {includeCatalogStep && step === 'catalog' && (
                   <CatalogStep<ClusterCatalogItem, ClusterWizardValues>
                     catalogService={ClusterCatalogItems}
-                    isInitializing={Boolean(initialCatalogItemId) && catalogItemQuery.isPending}
                     getInitialFormValues={getInitialFormValues}
+                    onCatalogItemSelected={setSelectedCatalogItem}
                   />
                 )}
                 {step === 'general' && <ClusterGeneralStep />}
                 {step === 'configuration' && <ClusterConfigurationStep />}
                 {step === 'networking' && <ClusterNetworkingStep />}
+                {step === 'addOnOperators' && <ClusterAddOnOperatorsStep />}
                 {step === 'review' && <ClusterReviewStep />}
               </WizardStep>
             ))}

@@ -13,6 +13,8 @@ language governing permissions and limitations under the License.
 
 package idp
 
+import "maps"
+
 // Tenant represents a Keycloak Organization - a logical grouping of users, groups, and applications.
 // This type provides a Go-idiomatic API over the raw Keycloak JSON representation.
 type Tenant struct {
@@ -77,6 +79,9 @@ type IdentityProvider struct {
 
 	// Enabled indicates whether this IdP is active
 	Enabled bool
+
+	// GroupsClaim names the upstream OIDC claim to map. An empty value disables the import.
+	GroupsClaim string
 
 	// Config contains provider-specific configuration settings.
 	// Secrets are automatically filtered by the IdP system and never returned in GET responses.
@@ -152,7 +157,16 @@ type keycloakIdentityProvider struct {
 	InternalID  string            `json:"internalId,omitempty"`
 	ProviderID  string            `json:"providerId"`
 	Enabled     bool              `json:"enabled"`
+	TrustEmail  bool              `json:"trustEmail,omitempty"`
 	Config      map[string]string `json:"config,omitempty"` // Provider-specific configuration
+}
+
+type keycloakIdentityProviderMapper struct {
+	ID                     string            `json:"id,omitempty"`
+	Name                   string            `json:"name"`
+	IdentityProviderAlias  string            `json:"identityProviderAlias"`
+	IdentityProviderMapper string            `json:"identityProviderMapper"`
+	Config                 map[string]string `json:"config"`
 }
 
 // Conversion functions between Go-idiomatic types and Keycloak JSON types.
@@ -308,13 +322,21 @@ func toKeycloakIdentityProvider(idpProvider *IdentityProvider) *keycloakIdentity
 	if idpProvider == nil {
 		return nil
 	}
+	config := maps.Clone(idpProvider.Config)
+	if config == nil {
+		config = make(map[string]string)
+	}
+	// Keycloak defaults this to false, exposing the provider before its
+	// organization can be resolved from the user's email domain.
+	config[keycloakHideIdPWhenOrganizationUnknown] = "true"
 
 	return &keycloakIdentityProvider{
 		Alias:       idpProvider.Alias,
 		DisplayName: idpProvider.DisplayName,
 		ProviderID:  idpProvider.Type,
 		Enabled:     idpProvider.Enabled,
-		Config:      idpProvider.Config,
+		TrustEmail:  true,
+		Config:      config,
 	}
 }
 
@@ -322,12 +344,14 @@ func fromKeycloakIdentityProvider(kcIdp *keycloakIdentityProvider) *IdentityProv
 	if kcIdp == nil {
 		return nil
 	}
+	config := maps.Clone(kcIdp.Config)
+	delete(config, keycloakHideIdPWhenOrganizationUnknown)
 
 	return &IdentityProvider{
 		Alias:       kcIdp.Alias,
 		DisplayName: kcIdp.DisplayName,
 		Type:        kcIdp.ProviderID,
 		Enabled:     kcIdp.Enabled,
-		Config:      kcIdp.Config,
+		Config:      config,
 	}
 }

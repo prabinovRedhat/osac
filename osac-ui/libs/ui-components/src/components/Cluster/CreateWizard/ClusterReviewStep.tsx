@@ -12,12 +12,9 @@ import {
 } from '@patternfly/react-core';
 import { useFormikContext } from 'formik';
 
-import { Projects } from '@osac/types';
+import { ClusterVersions, Projects } from '@osac/types';
 import { useListResource } from '@osac/ui-components/api/use-resource';
-import {
-  CLUSTER_VERSION_ACTIVE_LIST_FILTER,
-  useClusterVersions,
-} from '@osac/ui-components/api/v1/cluster-versions';
+import { CLUSTER_VERSION_ACTIVE_LIST_FILTER } from '@osac/ui-components/components/Cluster/cluster-versions';
 import {
   fullProjectPathToQueryFilter,
   getProjectName,
@@ -25,6 +22,7 @@ import {
 import { getErrorMessage } from '@osac/ui-components/utils/error';
 
 import { formatClusterNodeSetReview } from './clusterNodeSetReview';
+import ClusterOperatorSummary from './ClusterOperatorSummary';
 import { ClusterWizardValues } from './fields';
 import { findVersionByName, versionDisplayName } from './versionUtils';
 import { useTranslation } from '../../../hooks/useTranslation';
@@ -46,9 +44,10 @@ export const ClusterReviewStep = () => {
   const { t } = useTranslation();
   const { values } = useFormikContext<ClusterWizardValues>();
 
-  const { data: versions = [] } = useClusterVersions({
+  const { data: versionReply } = useListResource(ClusterVersions, {
     filter: CLUSTER_VERSION_ACTIVE_LIST_FILTER,
   });
+  const versions = versionReply?.items ?? [];
 
   const {
     data: projects,
@@ -110,7 +109,7 @@ export const ClusterReviewStep = () => {
           <DescriptionListGroup>
             <DescriptionListTerm>{t('SSH public key')}</DescriptionListTerm>
             <DescriptionListDescription>
-              {displayValue(values.spec.sshPublicKey.value)}
+              {displayValue(values.spec.sshKey.value)}
             </DescriptionListDescription>
           </DescriptionListGroup>
           <DescriptionListGroup>
@@ -161,7 +160,6 @@ export const ClusterReviewStep = () => {
           </DescriptionListGroup>
         </DescriptionList>
       </StackItem>
-
       <StackItem>
         <Title headingLevel="h3">{t('Cluster Networking')}</Title>
       </StackItem>
@@ -178,6 +176,17 @@ export const ClusterReviewStep = () => {
             <DescriptionListTerm>{t('Service CIDR')}</DescriptionListTerm>
             <DescriptionListDescription>
               {displayValue(values.spec.network.serviceCidr.value)}
+            </DescriptionListDescription>
+          </DescriptionListGroup>
+        </DescriptionList>
+      </StackItem>
+      <StackItem>
+        <Title headingLevel="h3">{t('Add-on operators')}</Title>
+        <DescriptionList isHorizontal isCompact>
+          <DescriptionListGroup>
+            <DescriptionListTerm>{t('Final selection')}</DescriptionListTerm>
+            <DescriptionListDescription>
+              <ClusterOperatorSummary references={values.spec.addOnOperators.value} />
             </DescriptionListDescription>
           </DescriptionListGroup>
         </DescriptionList>

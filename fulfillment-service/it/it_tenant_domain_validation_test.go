@@ -21,12 +21,13 @@ import (
 	. "github.com/onsi/gomega"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/uuid"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
 
-var _ = Describe("Tenant domain validation (protovalidate)", func() {
+var _ = Describe("Tenant domain validation (protovalidate)", Label("area:core"), func() {
 	var (
 		ctx          context.Context
 		tenantClient privatev1.TenantsClient
@@ -126,7 +127,7 @@ var _ = Describe("Tenant domain validation (protovalidate)", func() {
 	It("Rejects domain longer than 253 characters", func() {
 		// Create a domain > 253 chars
 		longDomain := ""
-		for i := 0; i < 30; i++ {
+		for range 30 {
 			longDomain += "verylonglabel."
 		}
 		longDomain += "com" // Total > 253
@@ -213,7 +214,7 @@ var _ = Describe("Tenant domain validation (protovalidate)", func() {
 
 	It("Rejects domain with label longer than 63 characters", func() {
 		longLabel := ""
-		for i := 0; i < 64; i++ {
+		for range 64 {
 			longLabel += "a"
 		}
 		invalidDomain := longLabel + ".com"
@@ -373,6 +374,7 @@ var _ = Describe("Tenant domain validation (protovalidate)", func() {
 					Domains: []string{"upd-new-" + created.Object.Id + ".com", "upd-another-" + created.Object.Id + ".org"},
 				}.Build(),
 			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"spec.domains"}},
 		}.Build())
 
 		Expect(err).ToNot(HaveOccurred())
@@ -411,6 +413,7 @@ var _ = Describe("Tenant domain validation (protovalidate)", func() {
 					Domains: []string{"invalid"},
 				}.Build(),
 			}.Build(),
+			UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"spec.domains"}},
 		}.Build())
 
 		Expect(err).To(HaveOccurred())

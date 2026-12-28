@@ -52,7 +52,11 @@ const getAdminNav = (t: TFunction): NavRow[] => [
     kind: 'section',
     id: 'nav-administration',
     label: t('Administration'),
-    children: [{ kind: 'link', id: 'tenant', label: t('Tenants'), path: '/admin/tenants' }],
+    children: [
+      { kind: 'link', id: 'tenant', label: t('Tenants'), path: '/admin/tenants' },
+      { kind: 'link', id: 'quotas', label: t('Quotas'), path: '/admin/quotas' },
+      { kind: 'link', id: 'billing', label: t('Billing'), path: '/admin/billing' },
+    ],
   },
   {
     kind: 'section',
@@ -80,16 +84,17 @@ const getAdminNav = (t: TFunction): NavRow[] => [
     children: [
       {
         kind: 'link',
+        id: 'add-on-operators',
+        label: t('Add-on operators'),
+        path: '/admin/infrastructure/add-on-operators',
+        service: ServiceTier.CAAS,
+      },
+      {
+        kind: 'link',
         id: 'instance-types',
         label: t('Instance types'),
         path: '/admin/infrastructure/instance-types',
         service: ServiceTier.VMAAS,
-      },
-      {
-        kind: 'link',
-        id: 'external-ip-pools',
-        label: t('External IP pools'),
-        path: '/admin/infrastructure/external-ip-pools',
       },
       {
         kind: 'link',
@@ -106,12 +111,18 @@ const getAdminNav = (t: TFunction): NavRow[] => [
       },
     ],
   },
-  getNetworkNav(t),
+  getProviderNetworkNav(t),
   getSecretsNav(t),
 ];
 
 const getTenantAdminNav = (t: TFunction): NavRow[] => [
   ...getBaseNav(t),
+  {
+    kind: 'section',
+    id: 'nav-administration',
+    label: t('Administration'),
+    children: [{ kind: 'link', id: 'quotas', label: t('Quotas'), path: '/quotas' }],
+  },
   getStorageNav(t),
   ...getIdpLinks(t),
   getNetworkNav(t),
@@ -175,6 +186,20 @@ const getStorageNav = (t: TFunction): NavRow => ({
   children: [{ kind: 'link', id: 'volumes', label: t('Volumes'), path: '/storage/volumes' }],
 });
 
+const getProviderNetworkNav = (t: TFunction): NavRow => ({
+  kind: 'section',
+  id: 'nav-tenant-networking',
+  label: t('Networking'),
+  children: [
+    {
+      kind: 'link',
+      id: 'external-ip-pools',
+      label: t('External IP pools'),
+      path: '/admin/infrastructure/external-ip-pools',
+    },
+  ],
+});
+
 const getNetworkNav = (t: TFunction): NavRow => ({
   kind: 'section',
   id: 'nav-tenant-networking',
@@ -188,6 +213,12 @@ const getNetworkNav = (t: TFunction): NavRow => ({
     },
     {
       kind: 'link',
+      id: 'subnets',
+      label: t('Subnets'),
+      path: '/networking/subnets',
+    },
+    {
+      kind: 'link',
       id: 'security-groups',
       label: t('Security groups'),
       path: '/networking/security-groups',
@@ -197,6 +228,12 @@ const getNetworkNav = (t: TFunction): NavRow => ({
       id: 'external-ips',
       label: t('External IPs'),
       path: '/networking/external-ips',
+    },
+    {
+      kind: 'link',
+      id: 'nat-gateways',
+      label: t('NAT gateways'),
+      path: '/networking/nat-gateways',
     },
   ],
 });

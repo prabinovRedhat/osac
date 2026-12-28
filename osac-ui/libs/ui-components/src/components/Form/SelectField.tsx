@@ -1,4 +1,12 @@
-import { type MouseEvent, type ReactNode, type Ref, useEffect, useMemo, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+  type Ref,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
 import {
   FormGroup,
   MenuToggle,
@@ -6,6 +14,7 @@ import {
   Select,
   SelectList,
   SelectOption,
+  type SelectProps,
 } from '@patternfly/react-core';
 import { useField } from 'formik';
 
@@ -17,6 +26,8 @@ export interface SelectFieldOption {
   value: string | number;
   label: string;
   isDisabled?: boolean;
+  /** Rendered disabled but still reachable and announced, unlike a native disabled option. */
+  isAriaDisabled?: boolean;
   description?: React.ReactNode;
 }
 
@@ -36,6 +47,9 @@ export interface SelectFieldProps {
   onSelect?: (value: string | number) => void;
   asFormGroup?: boolean;
   labelInfo?: ReactNode;
+  popperProps?: SelectProps['popperProps'];
+  isScrollable?: boolean;
+  maxMenuHeight?: string;
 }
 
 export const SelectField = ({
@@ -53,6 +67,9 @@ export const SelectField = ({
   onSelect: onSelectProp,
   asFormGroup = true,
   labelInfo,
+  popperProps,
+  isScrollable,
+  maxMenuHeight,
 }: SelectFieldProps) => {
   const [field, meta, helpers] = useField<string | number>(name);
   const [isOpen, setIsOpen] = useState(false);
@@ -73,8 +90,10 @@ export const SelectField = ({
     ) {
       return;
     }
-    void helpers.setValue(options[0].value, false);
-  }, [autoSelectSingleOption, field.value, helpers, isDisabled, isLoading, options]);
+    const value = options[0].value;
+    void helpers.setValue(value, false);
+    onSelectProp?.(value);
+  }, [autoSelectSingleOption, field.value, helpers, isDisabled, isLoading, onSelectProp, options]);
 
   const toggleLabel = useMemo(() => {
     return options.find(({ value }) => value === field.value)?.label ?? effectivePlaceholder;
@@ -87,11 +106,22 @@ export const SelectField = ({
     setIsOpen(false);
   };
 
+  const onEscapeCapture = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== 'Escape' || !isOpen) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setIsOpen(false);
+    document.getElementById(fieldId)?.focus();
+  };
+
   const toggle = (toggleRef: Ref<MenuToggleElement>) => (
     <MenuToggle
       ref={toggleRef}
       id={fieldId}
       onClick={() => setIsOpen((wasOpen) => !wasOpen)}
+      onKeyDownCapture={onEscapeCapture}
       isExpanded={isOpen}
       isDisabled={controlDisabled}
       isFullWidth
@@ -114,6 +144,10 @@ export const SelectField = ({
         onOpenChange={setIsOpen}
         toggle={toggle}
         shouldFocusToggleOnSelect
+        popperProps={popperProps}
+        isScrollable={isScrollable}
+        maxMenuHeight={maxMenuHeight}
+        onKeyDownCapture={onEscapeCapture}
         aria-label={label}
       >
         <SelectList>
@@ -122,6 +156,7 @@ export const SelectField = ({
               key={option.value}
               value={option.value}
               isDisabled={option.isDisabled}
+              isAriaDisabled={option.isAriaDisabled}
               description={option.description}
             >
               {option.label}

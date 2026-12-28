@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from jinja2 import Environment
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROOT / "collections/ansible_collections/osac/templates/roles/cudn_evpn"
@@ -287,23 +288,30 @@ def test_namespace_selector_matches_the_namespace_labels() -> None:
                          "physical_ipv4_cidrs": ["10.0.1.128/26"], "lb_vip_ipv4_cidrs": ["10.0.1.192/26"]},
          ["10.0.1.128/25"]),
         # plan 0.75 / 0.25 / 0 (VMaaS only)
-        ("10.0.1.0/24", IPAM, ["10.0.1.192/26"]),
-        # plan 1 / 0 / 0: nothing outside the overlay
+        ("10.0.1.0/24", IPAM,
+         ["10.0.1.192/26"]),
+        # plan 1 / 0 / 0: OVN allocates across the entire overlay range.
         ("10.0.1.0/24", {"gateway_ipv4": "10.0.1.1", "overlay_ipv4_cidrs": ["10.0.1.0/24"],
-                         "physical_ipv4_cidrs": [], "lb_vip_ipv4_cidrs": []}, []),
+                         "physical_ipv4_cidrs": [], "lb_vip_ipv4_cidrs": []},
+         []),
         # plan 0.5 / 0.5 / 0 on a /20
         ("172.16.0.0/20", {"gateway_ipv4": "172.16.0.1", "overlay_ipv4_cidrs": ["172.16.0.0/21"],
                            "physical_ipv4_cidrs": ["172.16.8.0/21"], "lb_vip_ipv4_cidrs": []},
          ["172.16.8.0/21"]),
     ],
 )
-def test_reserved_subnets_are_the_subnet_minus_the_overlay(subnet: str, ipam: dict, reserved: list) -> None:
+def test_reserved_subnets_are_the_subnet_minus_the_remaining_overlay(subnet: str, ipam: dict, reserved: list) -> None:
     layer2 = ce.layer2_addressing(subnet, ipam)
     assert layer2["reservedSubnets"] == reserved
     gateway = ipaddress.ip_address(ipam["gateway_ipv4"])
     management = ipaddress.ip_network(subnet).network_address + 2
     assert layer2["infrastructureSubnets"] == [f"{gateway}/32", f"{management}/32"]
     assert layer2["defaultGatewayIPs"] == [ipam["gateway_ipv4"]]
+
+
+def test_layer2_addressing_rejects_subnets_smaller_than_a_slash_29() -> None:
+    with pytest.raises(ce._InputError, match="prefix length /29 or shorter"):
+        ce.layer2_addressing("10.0.1.0/30", IPAM)
 
 
 def test_infrastructure_addresses_are_inside_the_overlay_range() -> None:
@@ -339,25 +347,25 @@ def test_reserved_and_infrastructure_never_overlap_and_cover_the_subnet() -> Non
     infra = [ipaddress.ip_network(n) for n in layer2["infrastructureSubnets"]]
     overlay = [ipaddress.ip_network(n) for n in ipam["overlay_ipv4_cidrs"]]
     assert not any(r.overlaps(i) for r in reserved for i in infra)
-    # network + 2 is inside the overlay range, so only the gateway adds addresses.
     outside = [i for i in infra if not any(i.subnet_of(o) for o in overlay)]
     total = sum(n.num_addresses for n in reserved + outside + overlay)
     assert total == 256
 
 
-def test_cudn_without_reserved_subnets_omits_the_field() -> None:
+def test_cudn_keeps_the_full_overlay_available_to_ovn_dhcp() -> None:
     ipam = {"gateway_ipv4": "10.0.1.1", "overlay_ipv4_cidrs": ["10.0.1.0/24"],
             "physical_ipv4_cidrs": [], "lb_vip_ipv4_cidrs": []}
     layer2 = plan("create_subnet", ipam=ipam)["cudn_manifest"]["spec"]["network"]["layer2"]
-    assert "reservedSubnets" not in layer2
+    assert layer2.get("reservedSubnets", []) == []
 
 
 def test_more_than_25_reserved_subnets_is_a_final_implementation_limit() -> None:
-    # 32 overlay /28 islands in a /22 leave 32 separate gaps to reserve.
-    overlay = [f"10.0.{i // 16}.{(i % 16) * 16}/28" for i in range(0, 64, 2)]
+    # A full first /21 and 32 overlay /28 islands still leave more than 25 gaps
+    # to reserve from OVN allocation.
+    overlay = ["10.0.0.0/21", *[f"10.0.{i // 16}.{(i % 16) * 16}/28" for i in range(128, 192, 2)]]
     ipam = {"gateway_ipv4": "10.0.0.1", "overlay_ipv4_cidrs": overlay,
             "physical_ipv4_cidrs": [], "lb_vip_ipv4_cidrs": []}
-    resource = snapshot("Subnet", SUBNET, {"ipv4Cidr": "10.0.0.0/22"})
+    resource = snapshot("Subnet", SUBNET, {"ipv4Cidr": "10.0.0.0/20"})
     err = error("create_subnet", ipam=ipam, resource=resource)
     assert err["retryable"] is False
     assert "implementation limit" in err["message"] and "25" in err["message"]
@@ -706,6 +714,11 @@ def test_malformed_common_input_is_final(overrides: dict) -> None:
     assert set(err) == {"message", "retryable"}
 
 
+@pytest.mark.parametrize("task", ce.TASKS)
+def test_vm_services_change_no_task(task: str) -> None:
+    assert plan(task, vm_services={"dhcp": "kubernetes", "default_route": True}) == plan(task)
+
+
 def test_names_are_keyed_by_api_ids_only() -> None:
     renamed = dict(VN_SNAP, metadata={**VN_SNAP["metadata"], "name": "renamed", "uid": "other"})
     assert plan("create_virtual_network", resource=renamed)["namespace"] == plan("create_virtual_network")["namespace"]
@@ -717,6 +730,89 @@ def test_owned_checks_kind_id_and_tenant() -> None:
     assert not ce.cudn_evpn_owned(ns, "virtualnetwork", VN, "other")
     assert not ce.cudn_evpn_owned(ns, "subnet", VN, TENANT)
     assert not ce.cudn_evpn_owned({}, "virtualnetwork", VN, TENANT)
+
+
+def test_an_object_of_another_manager_is_not_owned() -> None:
+    ns = plan("create_virtual_network")["namespace_manifest"]
+    ns["metadata"]["labels"][ce.LABEL_MANAGER] = "openperouter_evpn"
+    assert not ce.cudn_evpn_owned(ns, "virtualnetwork", VN, TENANT)
+    cudn = owned_cudn()
+    cudn["metadata"]["labels"][ce.LABEL_MANAGER] = "openperouter_evpn"
+    assert ce.cudn_evpn_cudn_assess(cudn, plan("create_subnet"))["state"] == "foreign"
+
+
+def live_namespace() -> dict:
+    ns = copy.deepcopy(plan("create_virtual_network")["namespace_manifest"])
+    ns["metadata"]["labels"].update({f"subnet.osac.openshift.io/{SUBNET2}": "", "kubernetes.io/metadata.name": f"osac-vn-{VN}"})
+    ns["metadata"]["annotations"]["openshift.io/sa.scc.mcs"] = "s0:c1,c2"
+    return ns
+
+
+def test_an_intact_namespace_with_foreign_metadata_needs_no_patch() -> None:
+    assert ce.cudn_evpn_metadata_patch(live_namespace(), plan("create_virtual_network")["namespace_manifest"]) is None
+
+
+@pytest.mark.parametrize("label", [ce.LABEL_VN, ce.LABEL_MANAGER])
+def test_a_lost_namespace_label_is_restored_without_naming_foreign_labels(label: str) -> None:
+    ns, wanted = live_namespace(), plan("create_virtual_network")["namespace_manifest"]
+    del ns["metadata"]["labels"][label]
+    assert ce.cudn_evpn_owned(ns, "virtualnetwork", VN, TENANT)
+    assert ce.cudn_evpn_metadata_patch(ns, wanted) == {"metadata": {"labels": wanted["metadata"]["labels"]}}
+
+
+def step(task: str, name: str) -> dict:
+    return next(t for t in _tasks(ROLE / f"tasks/{task}.yaml") if t.get("name") == name)
+
+
+def jinja() -> Environment:
+    env = Environment()
+    env.filters.update({f"osac.templates.{name}": func for name, func in ce.FilterModule().filters().items()})
+    return env
+
+
+def holds(conditions: list, **variables) -> bool:
+    return all(jinja().compile_expression(c)(**variables) for c in conditions)
+
+
+@pytest.mark.parametrize(("manager", "deleted"), [("cudn_evpn", True), (None, True), ("openperouter_evpn", False)])
+def test_delete_subnet_deletes_only_the_network_of_this_manager(manager: str | None, deleted: bool) -> None:
+    cudn = owned_cudn()
+    cudn["metadata"]["labels"].pop(ce.LABEL_MANAGER)
+    if manager:
+        cudn["metadata"]["labels"][ce.LABEL_MANAGER] = manager
+    when = step("delete_subnet", "Delete the hub network this Subnet owns and wait until it is gone")["when"]
+    assert holds(when, cudn_evpn=plan("delete_subnet"), _meta=cudn["metadata"],
+                 _cudn_evpn_live={"resources": [cudn]}) is deleted
+
+
+@pytest.mark.parametrize(("manager", "unbound"), [("cudn_evpn", True), (None, True), ("openperouter_evpn", False)])
+def test_detach_changes_only_the_policies_of_this_manager(manager: str | None, unbound: bool) -> None:
+    policy = copy.deepcopy(plan("create_security_group")["policy_manifest"])
+    policy["metadata"]["labels"].pop(ce.LABEL_MANAGER)
+    if manager:
+        policy["metadata"]["labels"][ce.LABEL_MANAGER] = manager
+    when = step("delete_network_attachment", "Remove the VM from each policy that selects it")["when"]
+    assert holds([when], cudn_evpn=plan("delete_network_attachment"), cudn_evpn_policy=policy) is unbound
+
+
+@pytest.mark.parametrize(("labels", "stops"), [({}, True), ({"k8s-manager": "openperouter_evpn"}, True), (None, False)])
+def test_only_a_foreign_baseline_policy_stops_the_create(labels: dict | None, stops: bool) -> None:
+    p = plan("create_virtual_network")
+    policy = copy.deepcopy(p["baseline_manifest"])
+    if labels == {}:
+        policy["metadata"]["labels"] = {}
+    elif labels:
+        policy["metadata"]["labels"][ce.LABEL_MANAGER] = labels["k8s-manager"]
+    when = step("create_virtual_network", "Stop when the baseline deny policy belongs to something else")["when"]
+    assert holds(when, cudn_evpn=p, _cudn_evpn_baseline={"resources": [policy]}) is stops
+    assert not holds(when, cudn_evpn=p, _cudn_evpn_baseline={"resources": []})
+
+
+def test_the_namespace_is_restored_with_a_merge_patch() -> None:
+    task = next(t for t in _tasks(ROLE / "tasks/create_virtual_network.yaml")
+                if t.get("name") == "Restore the namespace labels and annotations")
+    assert task["kubernetes.core.k8s"]["state"] == "patched"
+    assert task["kubernetes.core.k8s"]["merge_type"] == ["merge"]
 
 
 @pytest.mark.parametrize(
@@ -808,5 +904,5 @@ def test_an_attachment_only_learns_who_owns_the_network() -> None:
 def test_the_filter_plugin_publishes_every_helper() -> None:
     assert set(ce.FilterModule().filters()) == {
         "cudn_evpn_plan", "cudn_evpn_vtep_state", "cudn_evpn_cudn_ready", "cudn_evpn_cudn_assess",
-        "cudn_evpn_owned", "cudn_evpn_rules_patch", "cudn_evpn_membership_patch",
+        "cudn_evpn_owned", "cudn_evpn_metadata_patch", "cudn_evpn_rules_patch", "cudn_evpn_membership_patch",
     }

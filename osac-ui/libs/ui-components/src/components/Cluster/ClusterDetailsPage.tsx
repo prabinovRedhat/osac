@@ -1,26 +1,34 @@
 import { useParams } from 'react-router-dom';
+import { Code, ConnectError } from '@connectrpc/connect';
 
-import { useCluster } from '../../api/v1/cluster';
+import { Clusters } from '@osac/types';
+
+import { useGetResource } from '../../api/use-resource';
+import { isUnauthorizedError } from '../../utils/unauthorizedError';
 import { ResourceDetailsPageError } from '../Resource/ResourceDetailsPageError';
 import { ResourceDetailsPageLoading } from '../Resource/ResourceDetailsPageLoading';
 import ClusterDetailsPageContent from './Details/ClusterDetailsPageContent';
 
 export const ClusterDetailsPage = () => {
   const { clusterId } = useParams() as { clusterId: string };
-  const { data: cluster, isLoading, isError, error, refetch } = useCluster(clusterId);
+  const { data, isLoading, isError, isRefetchError, error, refetch } = useGetResource(
+    Clusters,
+    { id: clusterId },
+    { enabled: Boolean(clusterId) },
+  );
+  const errorCode = error instanceof ConnectError ? error.code : undefined;
+  const upgradeAdmissionStale =
+    isRefetchError &&
+    !isUnauthorizedError(error) &&
+    errorCode !== Code.Unauthenticated &&
+    errorCode !== Code.PermissionDenied &&
+    errorCode !== Code.NotFound;
 
   if (isLoading) {
-    return (
-      <ResourceDetailsPageLoading
-        parentTo="/clusters"
-        parentLabel="Clusters"
-        tabLabels={['Overview', 'Networking', 'Node sets']}
-        tabsId="cluster-detail-tabs"
-      />
-    );
+    return <ResourceDetailsPageLoading parentTo="/clusters" parentLabel="Clusters" />;
   }
 
-  if (isError) {
+  if (isError && !upgradeAdmissionStale) {
     return (
       <ResourceDetailsPageError
         parentTo="/clusters"
@@ -32,7 +40,7 @@ export const ClusterDetailsPage = () => {
     );
   }
 
-  if (!cluster) {
+  if (!data?.object) {
     return (
       <ResourceDetailsPageError
         parentTo="/clusters"
@@ -43,5 +51,10 @@ export const ClusterDetailsPage = () => {
     );
   }
 
-  return <ClusterDetailsPageContent cluster={cluster} />;
+  return (
+    <ClusterDetailsPageContent
+      cluster={data.object}
+      upgradeAdmissionStale={upgradeAdmissionStale}
+    />
+  );
 };

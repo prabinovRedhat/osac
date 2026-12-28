@@ -1,192 +1,130 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
-import { Protocol, SecurityRule } from '@osac/types';
+import { Protocol, type SecurityRule } from '@osac/types';
 
 import { SecurityGroupRulesTable } from './SecurityGroupRulesTable';
 
+const mockRules: SecurityRule[] = [
+  {
+    $typeName: 'osac.public.v1.SecurityRule',
+    protocol: Protocol.TCP,
+    portFrom: 80,
+    portTo: 80,
+    ipv4Cidr: '0.0.0.0/0',
+  },
+  {
+    $typeName: 'osac.public.v1.SecurityRule',
+    protocol: Protocol.UDP,
+    portFrom: 53,
+    portTo: 53,
+  },
+  {
+    $typeName: 'osac.public.v1.SecurityRule',
+    protocol: Protocol.ICMP,
+    ipv4Cidr: '10.0.0.0/8',
+  },
+];
+
 describe('SecurityGroupRulesTable', () => {
-  const mockRules: SecurityRule[] = [
-    {
-      $typeName: 'osac.public.v1.SecurityRule',
-      protocol: Protocol.TCP,
-      portFrom: 80,
-      portTo: 80,
-      ipv4Cidr: '0.0.0.0/0',
-    },
-    {
-      $typeName: 'osac.public.v1.SecurityRule',
-      protocol: Protocol.UDP,
-      portFrom: 53,
-      portTo: 53,
-    },
-    {
-      $typeName: 'osac.public.v1.SecurityRule',
-      protocol: Protocol.ICMP,
-      ipv4Cidr: '10.0.0.0/8',
-    },
-  ];
+  it('renders an empty state for ingress and explains the effect', () => {
+    render(<SecurityGroupRulesTable rules={[]} direction="ingress" />);
 
-  it('renders empty state for ingress with add button', () => {
-    const onAddRule = vi.fn();
-    render(
-      <SecurityGroupRulesTable
-        rules={[]}
-        direction="ingress"
-        onAddRule={onAddRule}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText(/No inbound rules yet/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Add rule/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'No inbound rules' })).toBeInTheDocument();
+    expect(
+      screen.getByText('Incoming traffic is blocked until you add a rule.'),
+    ).toBeInTheDocument();
   });
 
-  it('renders empty state for egress with add button', () => {
-    const onAddRule = vi.fn();
-    render(
-      <SecurityGroupRulesTable
-        rules={[]}
-        direction="egress"
-        onAddRule={onAddRule}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
+  it('renders an empty state for egress and explains the effect', () => {
+    render(<SecurityGroupRulesTable rules={[]} direction="egress" />);
 
-    expect(screen.getByText(/No outbound rules yet/)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'No outbound rules' })).toBeInTheDocument();
+    expect(
+      screen.getByText('Outgoing traffic is blocked until you add a rule.'),
+    ).toBeInTheDocument();
   });
 
-  it('renders rules table with protocol, port range, and CIDR columns', () => {
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('Protocol')).toBeInTheDocument();
-    expect(screen.getByText('Port Range')).toBeInTheDocument();
-    expect(screen.getByText('Source CIDR')).toBeInTheDocument();
-    expect(screen.getByText('Actions')).toBeInTheDocument();
-  });
-
-  it('shows Destination CIDR label for egress direction', () => {
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="egress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('Destination CIDR')).toBeInTheDocument();
-  });
-
-  it('formats protocol names correctly', () => {
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('TCP')).toBeInTheDocument();
-    expect(screen.getByText('UDP')).toBeInTheDocument();
-    expect(screen.getByText('ICMP')).toBeInTheDocument();
-  });
-
-  it('formats port range as single port when from equals to', () => {
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('80')).toBeInTheDocument();
-    expect(screen.getByText('53')).toBeInTheDocument();
-  });
-
-  it('formats IPv4 CIDRs', () => {
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('0.0.0.0/0')).toBeInTheDocument();
-    expect(screen.queryByText('::/0')).not.toBeInTheDocument();
-    expect(screen.getByText('10.0.0.0/8')).toBeInTheDocument();
-  });
-
-  it('calls onAddRule when Add rule button is clicked', async () => {
+  it('offers a link Edit rules action in the empty state when provided', async () => {
     const user = userEvent.setup();
-    const onAddRule = vi.fn();
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={onAddRule}
-        onEditRule={vi.fn()}
-        onDeleteRule={vi.fn()}
-      />,
-    );
+    const onEditRules = vi.fn();
+    render(<SecurityGroupRulesTable rules={[]} direction="ingress" onEditRules={onEditRules} />);
 
-    await user.click(screen.getByRole('button', { name: /Add rule/i }));
-    expect(onAddRule).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole('button', { name: 'Edit rules' });
+    expect(button).toHaveClass('pf-m-link');
+    expect(button).not.toHaveClass('pf-m-primary');
+
+    await user.click(button);
+
+    expect(onEditRules).toHaveBeenCalled();
   });
 
-  it('calls onEditRule with correct index when Edit is clicked', async () => {
-    const user = userEvent.setup();
-    const onEditRule = vi.fn();
-    render(
-      <SecurityGroupRulesTable
-        rules={mockRules}
-        direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={onEditRule}
-        onDeleteRule={vi.fn()}
-      />,
-    );
+  it('omits the Edit rules action when no handler is provided', () => {
+    render(<SecurityGroupRulesTable rules={[]} direction="ingress" />);
 
-    const editButtons = screen.getAllByRole('button', { name: /Edit/i });
-    await user.click(editButtons[1]);
-    expect(onEditRule).toHaveBeenCalledWith(1);
+    expect(screen.queryByRole('button', { name: 'Edit rules' })).not.toBeInTheDocument();
   });
 
-  it('calls onDeleteRule with correct index when Delete is clicked', async () => {
-    const user = userEvent.setup();
-    const onDeleteRule = vi.fn();
+  it('renders protocol, port range and source CIDR columns', () => {
+    render(<SecurityGroupRulesTable rules={mockRules} direction="ingress" />);
+
+    const table = screen.getByRole('grid', { name: 'Ingress rules' });
+    expect(within(table).getByText('Protocol')).toBeInTheDocument();
+    expect(within(table).getByText('Port range')).toBeInTheDocument();
+    expect(within(table).getByText('Source CIDR')).toBeInTheDocument();
+  });
+
+  it('renders destination CIDR for egress rules', () => {
+    render(<SecurityGroupRulesTable rules={mockRules} direction="egress" />);
+
+    const table = screen.getByRole('grid', { name: 'Egress rules' });
+    expect(within(table).getByText('Destination CIDR')).toBeInTheDocument();
+  });
+
+  it('shows each rule in form order with its formatted values', () => {
+    render(<SecurityGroupRulesTable rules={mockRules} direction="ingress" />);
+
+    const rows = within(screen.getByRole('grid', { name: 'Ingress rules' })).getAllByRole('row');
+    expect(rows).toHaveLength(4);
+
+    expect(within(rows[1]).getByText('TCP')).toBeInTheDocument();
+    expect(within(rows[1]).getByText('80')).toBeInTheDocument();
+    expect(within(rows[1]).getByText('0.0.0.0/0')).toBeInTheDocument();
+
+    expect(within(rows[2]).getByText('UDP')).toBeInTheDocument();
+    expect(within(rows[2]).getByText('53')).toBeInTheDocument();
+    expect(within(rows[2]).getByText('—')).toBeInTheDocument();
+
+    expect(within(rows[3]).getByText('ICMP')).toBeInTheDocument();
+    expect(within(rows[3]).getByText('10.0.0.0/8')).toBeInTheDocument();
+  });
+
+  it('offers no per-rule add, edit, or delete controls', () => {
+    render(<SecurityGroupRulesTable rules={mockRules} direction="ingress" />);
+
+    expect(screen.queryByRole('button', { name: /Add rule/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Edit/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete/i })).not.toBeInTheDocument();
+  });
+
+  it('renders a single port once when from and to match', () => {
     render(
       <SecurityGroupRulesTable
-        rules={mockRules}
+        rules={[
+          {
+            $typeName: 'osac.public.v1.SecurityRule',
+            protocol: Protocol.TCP,
+            portFrom: 443,
+            portTo: 443,
+            ipv4Cidr: '0.0.0.0/0',
+          },
+        ]}
         direction="ingress"
-        onAddRule={vi.fn()}
-        onEditRule={vi.fn()}
-        onDeleteRule={onDeleteRule}
       />,
     );
 
-    const deleteButtons = screen.getAllByRole('button', { name: /Delete/i });
-    await user.click(deleteButtons[2]);
-    expect(onDeleteRule).toHaveBeenCalledWith(2);
+    expect(screen.getByText('443')).toBeInTheDocument();
+    expect(screen.queryByText('443-443')).not.toBeInTheDocument();
   });
 });

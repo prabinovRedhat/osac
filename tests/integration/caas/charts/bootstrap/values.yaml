@@ -1,0 +1,16 @@
+images:
+  ee: ghcr.io/osac-project/osac-aap:latest
+  eePullPolicy: IfNotPresent
+imagePullSecrets: []
+project:
+  url: https://github.com/osac-project/osac.git
+  # The installer selects the checkout revision; direct Helm use requires a commit.
+  commit: ""
+bootstrap:
+  enabled: false
+networking:
+  # Always load the production networking task templates in the test AWX.
+  # OSAC provider provisioning is selected by its Helm values, independently.
+  enabled: true
+  # Kind-node path of the OSAC-6195 AgentlessNet fixture workspace (hostPath).
+  agentlessFixtureNodePath: ""

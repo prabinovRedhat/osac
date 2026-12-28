@@ -28,7 +28,7 @@ import (
 	publicv1 "github.com/osac-project/osac/proto/gen/osac/public/v1"
 )
 
-var _ = Describe("SelfSubjectAccessReview", func() {
+var _ = Describe("SelfSubjectAccessReview", Label("area:core"), func() {
 	var (
 		ctx                       context.Context
 		systemAdminReviewClient   publicv1.SelfSubjectAccessReviewsClient
@@ -62,7 +62,6 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 		normalUserReviewClient = publicv1.NewSelfSubjectAccessReviewsClient(normalUserConn)
 
 		tenantName = "engineering"
-		ensureTenantDefaultNetworkingFixture(ctx, tenantName, "")
 
 		// Create a bare metal instance type for the explicit cluster node sets.
 		templateClient := privatev1.NewClusterTemplatesClient(tool.InternalView().AdminConn())
@@ -181,6 +180,7 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 
 				// Verify actual operation succeeds
 				clusterName := fmt.Sprintf("test-cluster-%s", uuid.New()[24:32])
+				tenantNetwork := createNetworkFixture(ctx, tenantName, "")
 				createResp, err := systemAdminClustersClient.Create(ctx, publicv1.ClustersCreateRequest_builder{
 					Object: publicv1.Cluster_builder{
 						Metadata: publicv1.Metadata_builder{
@@ -188,12 +188,14 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 							Tenant: tenantName,
 						}.Build(),
 						Spec: publicv1.ClusterSpec_builder{
-							Template: publicv1.ClusterTemplateReference_builder{Id: templateID}.Build(),
-							NodeSets: testClusterNodeSets(instanceTypeID, 3),
+							Template:          publicv1.ClusterTemplateReference_builder{Id: templateID, Tenant: "shared"}.Build(),
+							NetworkAttachment: tenantNetwork.clusterAttachment(),
+							NodeSets:          testClusterNodeSets(instanceTypeID, 3),
 						}.Build(),
 					}.Build(),
 				}.Build())
 				Expect(err).ToNot(HaveOccurred())
+				Expect(createResp.GetObject().GetMetadata().GetTenant()).To(Equal(tenantName))
 				deferClusterDeletion(createResp.GetObject().GetId(), tool.InternalView().AdminConn())
 			})
 
@@ -240,6 +242,7 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 
 				// Verify actual operation succeeds
 				clusterName := fmt.Sprintf("test-cluster-%s", uuid.New()[24:32])
+				tenantNetwork := createNetworkFixture(ctx, tenantName, "")
 				createResp, err := tenantAdminClustersClient.Create(
 					ctx,
 					publicv1.ClustersCreateRequest_builder{
@@ -249,8 +252,9 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 								Tenant: tenantName,
 							}.Build(),
 							Spec: publicv1.ClusterSpec_builder{
-								Template: publicv1.ClusterTemplateReference_builder{Id: templateID}.Build(),
-								NodeSets: testClusterNodeSets(instanceTypeID, 3),
+								Template:          publicv1.ClusterTemplateReference_builder{Id: templateID, Tenant: "shared"}.Build(),
+								NetworkAttachment: tenantNetwork.clusterAttachment(),
+								NodeSets:          testClusterNodeSets(instanceTypeID, 3),
 							}.Build(),
 						}.Build(),
 					}.Build(),
@@ -287,7 +291,7 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 								Tenant: "b",
 							}.Build(),
 							Spec: publicv1.ClusterSpec_builder{
-								Template: publicv1.ClusterTemplateReference_builder{Id: templateID}.Build(),
+								Template: publicv1.ClusterTemplateReference_builder{Id: templateID, Tenant: "shared"}.Build(),
 								NodeSets: testClusterNodeSets(instanceTypeID, 3),
 							}.Build(),
 						}.Build(),
@@ -523,7 +527,6 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 
 	Describe("Reader permissions", func() {
 		It("allows a reader to check permissions without performing the checked operation", func() {
-			_, _ = getOrCreateTenantDefaultNetworkClassFixture(ctx)
 			readerConn, _ := createReaderRoleBindingAndConnection(ctx, "ben", "tenant-reader")
 			readerReviewClient := publicv1.NewSelfSubjectAccessReviewsClient(readerConn)
 			readerClustersClient := publicv1.NewClustersClient(readerConn)
@@ -569,7 +572,7 @@ var _ = Describe("SelfSubjectAccessReview", func() {
 				Object: publicv1.Cluster_builder{
 					Metadata: publicv1.Metadata_builder{Name: clusterName, Tenant: "development"}.Build(),
 					Spec: publicv1.ClusterSpec_builder{
-						Template: publicv1.ClusterTemplateReference_builder{Id: templateID}.Build(),
+						Template: publicv1.ClusterTemplateReference_builder{Id: templateID, Tenant: "shared"}.Build(),
 						NodeSets: testClusterNodeSets(instanceTypeID, 3),
 					}.Build(),
 				}.Build(),

@@ -17,13 +17,14 @@ import (
 	"context"
 
 	. "github.com/onsi/ginkgo/v2/dsl/core"
+	. "github.com/onsi/ginkgo/v2/dsl/decorators"
 	. "github.com/onsi/gomega"
 
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 	publicv1 "github.com/osac-project/osac/proto/gen/osac/public/v1"
 )
 
-var _ = Describe("Roles", func() {
+var _ = Describe("Roles", Label("area:core"), func() {
 	var (
 		ctx           context.Context
 		privateClient privatev1.RolesClient
@@ -53,7 +54,7 @@ var _ = Describe("Roles", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(listResponse).ToNot(BeNil())
 			items := listResponse.GetItems()
-			Expect(items).To(HaveLen(5))
+			Expect(items).To(HaveLen(6))
 
 			names := make([]string, len(items))
 			for i, item := range items {
@@ -65,6 +66,7 @@ var _ = Describe("Roles", func() {
 				"tenant-idp-manager",
 				"tenant-reader",
 				"cloud-provider-reader",
+				"tenant-user",
 			))
 		})
 
@@ -103,13 +105,14 @@ var _ = Describe("Roles", func() {
 						'tenant-admin',
 						'tenant-reader',
 						'tenant-idp-manager',
+						'tenant-user',
 					]
 				`),
 			}.Build())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(listResponse).ToNot(BeNil())
 			items := listResponse.GetItems()
-			Expect(items).To(HaveLen(3))
+			Expect(items).To(HaveLen(4))
 
 			names := make([]string, len(items))
 			for i, item := range items {
@@ -119,6 +122,7 @@ var _ = Describe("Roles", func() {
 				"tenant-admin",
 				"tenant-reader",
 				"tenant-idp-manager",
+				"tenant-user",
 			))
 		})
 

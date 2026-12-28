@@ -17,9 +17,9 @@ import {
 import { useFormikContext } from 'formik';
 
 import { type ResourceService, useListResource } from '../../api/use-resource';
-import { buildCatalogListFilter } from '../../api/v1/catalog-item-list-filter';
 import { useSession } from '../../hooks/use-session';
 import { useTranslation } from '../../hooks/useTranslation';
+import { buildCatalogListFilter } from '../catalog/catalog-item-list-filter';
 import CatalogItemCard from '../catalog/CatalogItemCard';
 import { CatalogItem, filterCatalogItemsBySearch } from '../catalog/catalogItemDisplay';
 import { useCatalogItemResourceLookups } from '../catalog/catalogItemResourceLookups';
@@ -36,14 +36,12 @@ const isCatalogItemList = <T extends CatalogItem>(value: unknown): value is { it
 
 interface Props<T extends CatalogItem, V extends CatalogFormValues> {
   catalogService: ResourceService<'list', DescMessage, DescMessage>;
-  isInitializing?: boolean;
   getInitialFormValues: (item: T) => V;
   onCatalogItemSelected?: (item: T) => void;
 }
 
 export const CatalogStep = <T extends CatalogItem, V extends CatalogFormValues>({
   catalogService,
-  isInitializing = false,
   getInitialFormValues,
   onCatalogItemSelected,
 }: Props<T, V>) => {
@@ -54,18 +52,20 @@ export const CatalogStep = <T extends CatalogItem, V extends CatalogFormValues>(
   const { values } = formik;
   const catalogFilter =
     role === 'tenant-user' ? buildCatalogListFilter({ published: 'published' }) : undefined;
-  const catalogQuery = useListResource<DescMessage, DescMessage, T[]>(
+  const catalogQuery = useListResource<DescMessage, DescMessage>(
     catalogService,
     catalogFilter ? { filter: catalogFilter } : {},
-    {},
-    (data) => (isCatalogItemList<T>(data) ? data.items : []),
   );
-  const loading = isInitializing || catalogQuery.isPending;
+  const loading = catalogQuery.isPending;
   const error = catalogQuery.isError;
   const retry = () => void catalogQuery.refetch();
 
   const filtered = useMemo(
-    () => filterCatalogItemsBySearch(catalogQuery.data ?? [], search),
+    () =>
+      filterCatalogItemsBySearch(
+        isCatalogItemList<T>(catalogQuery.data) ? catalogQuery.data.items : [],
+        search,
+      ),
     [catalogQuery.data, search],
   );
 

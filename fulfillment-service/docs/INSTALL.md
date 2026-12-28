@@ -4,10 +4,12 @@ This document describes how to install the service on OpenShift. It uses the Key
 identity management and presents three options for the PostgreSQL database: CloudNativePG (CNPG),
 the Crunchy PostgreSQL operator (PGO), and the Zalando PostgreSQL operator. These are just
 suggestions. The service will work with any PostgreSQL 18+ database as long as the connection
-details are provided correctly. Similarly, the service requires Keycloak specifically, but it will
-work with any Keycloak installation regardless of how it was deployed - whether via the operator,
-manually, or by other means - as long as it is correctly configured with the required realm,
-clients, and roles.
+details are provided correctly. Similarly, the service requires Keycloak specifically and supports
+any deployment method—operator, manual, or otherwise—provided it is correctly configured with the
+required realm, clients, and roles. When using organization-linked tenant identity providers,
+Keycloak 26.6.0 or later is required. Earlier versions do not apply OSAC's setting to hide these
+providers when the login email does not resolve an organization. See the [Keycloak version
+requirement](../../docs/guides/keycloak-configuration.md#keycloak-version-requirement).
 
 The steps below are meant to be followed in order. Each step assumes the previous ones have been
 completed. The commands are designed to be copied and executed directly, and the result should be a
@@ -43,14 +45,42 @@ export DOMAIN=$(oc get ingresses.config.openshift.io cluster -o json | jq -r '.s
 All commands in this guide use `${DOMAIN}` to construct hostnames, so you only need to set this
 once.
 
-## Enable HTTP/2
+## Upgrading to permanent ClusterOrder name reservations
 
-The service uses gRPC, which requires HTTP/2. This is not enabled by default in OpenShift, so you
-need to enable it first:
+Before upgrading from a release that does not reserve ClusterOrder names, stop
+all older Fulfillment controller instances and wait for their pods to terminate.
+Do not add hubs or manually create ClusterOrders during the upgrade. Older
+controllers can create orders without reserving their names, so a rolling update
+with old and new controllers running together cannot guarantee name uniqueness.
 
-```shell
-oc annotate ingresses.config.openshift.io cluster ingress.operator.openshift.io/default-enable-http2=true
-```
+After the upgrade, the controller inventories live ClusterOrders in every
+registered hub namespace before allocating a new name. If a hub cannot be read
+or two distinct orders share a name, allocation stays blocked and retries on a
+later reconciliation. Restore hub access or resolve the duplicate before
+provisioning new clusters. Fulfillment saves completion in PostgreSQL after
+all names are registered, so later controller restarts do not repeat the scan.
+Do not restart an older controller against this database after completion.
+Deleted orders from before the upgrade are not backfilled.
+
+After the upgrade, a new CaaS hub or a hub retargeted to a different API
+endpoint or namespace must have no ClusterOrders in the target namespace.
+Fulfillment enforces this when it can build a hub client from the submitted
+kubeconfig and list ClusterOrders in that namespace. If it cannot, for example
+because the kubeconfig is a placeholder or the hub is not reachable from
+Fulfillment, registration proceeds without the check and Fulfillment logs a
+warning. Credential rotation for the same endpoint and namespace does not
+require an empty namespace. Fulfillment rejects local credential file
+references and credential helpers before a hub client can use them.
+When retargeting a hub, update it to reference a new kubeconfig Secret so
+Fulfillment can validate the new target. Do not change the endpoint in the
+referenced Secret in place.
+
+## TLS and gRPC routing
+
+The fulfillment-service exposes its gRPC endpoints via OpenShift Routes with
+`tls.termination: passthrough`. The ingress controller forwards the raw TLS
+connection to the pod without terminating it, so no router-level HTTP/2 support and no
+cluster-level HTTP/2 annotation are required.
 
 ## Install cert-manager
 
@@ -748,7 +778,8 @@ includes the following clients:
 - `osac-admin` - A confidential service account client used by administrative tooling.
 - `osac-controller` - A confidential service account client used by the controller. This client
 needs the following roles from the `realm-management` client: `manage-realm`, `manage-users`,
-`view-realm`, and `view-users`.
+`view-realm`, and `view-users`. The tenant reconciler also uses this existing controller identity
+to create each tenant's reserved `system` Project during onboarding.
 
 The realm must also be configured so that access tokens include the `username` and `groups` claims.
 The service uses these claims to identify the user and determine group membership for authorization
@@ -914,6 +945,7 @@ spec:
         - manage-users
         - view-realm
         - view-users
+
 .
 ```
 
@@ -932,8 +964,9 @@ oc delete keycloakrealmimport -n keycloak osac
 
 ## Create the service secrets
 
-The service needs two secrets in its namespace: one for the database connection and one
-for the controller's OAuth credentials.
+The service needs two Secrets in its namespace: one for the database connection and one
+for the controller's OAuth credentials. Tenant onboarding uses the existing controller
+credentials to provision the system Project; it does not need a separate Secret.
 
 Create the namespace first:
 

@@ -1,110 +1,211 @@
-import { useMemo } from 'react';
+import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
-  SearchInput,
-  Toolbar,
+  EmptyState,
+  EmptyStateBody,
+  Gallery,
+  GalleryItem,
+  Stack,
+  StackItem,
   ToolbarContent,
+  ToolbarFilter,
   ToolbarGroup,
   ToolbarItem,
 } from '@patternfly/react-core';
-import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 
 import { Tenants } from '@osac/types/private';
 import { useListResource } from '@osac/ui-components/api/use-resource';
 import ListPage from '@osac/ui-components/components/Page/ListPage';
 import ListPageBody from '@osac/ui-components/components/Page/ListPageBody';
+import ListPageToolbar from '@osac/ui-components/components/Page/ListPageToolbar';
 import CreateButton from '@osac/ui-components/components/Primitives/CreateButton.tsx';
-import { Timestamp } from '@osac/ui-components/components/Primitives/Timestamp';
-import ResourceNameField from '@osac/ui-components/components/Resource/ResourceNameField.tsx';
-import { SubtleContent } from '@osac/ui-components/components/SubtleContent/SubtleContent';
-import TenantActionsMenu from '@osac/ui-components/components/Tenant/TenantActionsMenu';
-import { SEARCH_PARAM, usePageFilter } from '@osac/ui-components/hooks/use-page-filter.ts';
+import DebounceSearchInput from '@osac/ui-components/components/Primitives/DebounceSearchInput';
+import ViewSwitcher from '@osac/ui-components/components/Primitives/ViewSwitcher';
+import {
+  SEARCH_PARAM,
+  useArrayPageFilter,
+  usePageFilter,
+} from '@osac/ui-components/hooks/use-page-filter.ts';
+import { useViewType } from '@osac/ui-components/hooks/use-view-type';
 import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
 
-import TenantStatusLabel from '../../components/Tenant/TenantStatusLabel';
+import TenantCard from './TenantCard';
+import TenantSetupFilter from './TenantSetupFilter';
+import TenantStateFilter from './TenantStateFilter';
+import TenantTable from './TenantTable';
+import { useTenantBilling } from './useTenantBilling';
+import {
+  SETUP_FILTER_PARAM,
+  STATE_FILTER_PARAM,
+  TENANT_STATE_FILTER_TO_ENUM,
+  type TenantSetupFilterValue,
+  type TenantStateFilterValue,
+  buildTenantListFilter,
+  getTenantSetupLabels,
+  getTenantStateLabels,
+  isTenantSetupFilterValue,
+  isTenantStateFilterValue,
+} from './utils';
+import BillingProviderUnavailableAlert from '../Billing/BillingProviderUnavailableAlert';
+
+const TENANTS_VIEW_KEY = 'tenants';
 
 const TenantListPage = () => {
   const { t } = useTranslation();
+  const [, setSearchParams] = useSearchParams();
   const [search, setSearch] = usePageFilter(SEARCH_PARAM);
+  const [stateFilters, toggleStateFilter, clearStateFilter] =
+    useArrayPageFilter<TenantStateFilterValue>(STATE_FILTER_PARAM, isTenantStateFilterValue);
+  const [setupFilters, toggleSetupFilter, clearSetupFilter] =
+    useArrayPageFilter<TenantSetupFilterValue>(SETUP_FILTER_PARAM, isTenantSetupFilterValue);
+  const [viewType] = useViewType(TENANTS_VIEW_KEY);
+  const [searchResetKey, setSearchResetKey] = useState(0);
+  const hasBillingDependentFilters = setupFilters.some(
+    (value) => value === 'ready' || value === 'needs-billing',
+  );
+  const setupBilling = useTenantBilling(undefined, {
+    includeSetupFilterAssignments: hasBillingDependentFilters,
+  });
+  const stateLabels = getTenantStateLabels(t);
+  const setupLabels = getTenantSetupLabels(t);
+  const activeFilterLabels = [
+    ...stateFilters.map((value) => stateLabels[TENANT_STATE_FILTER_TO_ENUM[value]]),
+    ...setupFilters.map((value) => setupLabels[value]),
+    ...(search.trim() ? [`${t('Search tenants')}: ${search.trim()}`] : []),
+  ];
 
-  const { data, isLoading, error } = useListResource(Tenants);
+  const filter = buildTenantListFilter({
+    stateFilters,
+    setupFilters,
+    nameSearch: search.trim(),
+    billing: setupBilling,
+    t,
+  });
 
-  const filteredTenants = useMemo(() => {
-    if (!search || !data?.items) {
-      return data?.items || [];
-    }
-    const lowerSearch = search.toLowerCase();
-    return data.items.filter((tenant) => {
-      const name = tenant.metadata?.name ?? tenant.id;
-      return name.toLowerCase().includes(lowerSearch);
+  const {
+    data,
+    isLoading: dataLoading,
+    isPlaceholderData,
+    error,
+  } = useListResource(Tenants, { filter });
+
+  const items = data?.items ?? [];
+  const billing = useTenantBilling(undefined, { tenantIds: items.map((tenant) => tenant.id) });
+  const isBillingLoading = setupBilling.isLoading || setupBilling.providerStatusIsLoading;
+  const isLoading =
+    dataLoading || isPlaceholderData || (hasBillingDependentFilters && isBillingLoading);
+  const pageError = error ?? (hasBillingDependentFilters ? setupBilling.listError : undefined);
+
+  const isFiltered = Boolean(search || stateFilters.length || setupFilters.length);
+
+  const showEmptyState = !isLoading && !pageError && items.length === 0;
+
+  const clearAllFilters = () => {
+    setSearchResetKey((key) => key + 1);
+    requestAnimationFrame(() => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete(SEARCH_PARAM);
+          next.delete(STATE_FILTER_PARAM);
+          next.delete(SETUP_FILTER_PARAM);
+          return next;
+        },
+        { replace: true },
+      );
     });
-  }, [search, data?.items]);
+  };
+
+  const emptyState = !isFiltered ? (
+    <EmptyState titleText={t('No tenants found')} headingLevel="h2">
+      <EmptyStateBody>{t('No tenants are available yet.')}</EmptyStateBody>
+    </EmptyState>
+  ) : (
+    <EmptyState titleText={t('No tenants match your filters')} headingLevel="h2">
+      <EmptyStateBody>
+        <Stack hasGutter>
+          <StackItem>{t('Try a different status, setup state, or search term.')}</StackItem>
+          {activeFilterLabels.length > 0 && <StackItem>{activeFilterLabels.join(', ')}</StackItem>}
+        </Stack>
+      </EmptyStateBody>
+    </EmptyState>
+  );
 
   return (
     <ListPage
       title={t('Tenants')}
       description={t('Manage tenants for this cloud platform.')}
-      error={error}
+      error={pageError}
       actions={
         <CreateButton service={Tenants} to="/admin/tenants/create">
-          {t('Create tenant')}
+          {t('Register tenant')}
         </CreateButton>
       }
     >
-      <ListPageBody isLoading={isLoading} error={error}>
-        <Toolbar>
-          <ToolbarContent>
-            <ToolbarGroup>
-              <ToolbarItem>
-                <SearchInput
-                  placeholder={t('Search tenants by name…')}
-                  value={search}
-                  onChange={(_e, v) => setSearch(v)}
-                  onClear={() => setSearch('')}
-                  aria-label={t('Search tenants')}
+      <Stack hasGutter>
+        <StackItem>
+          <ListPageToolbar clearAllFilters={clearAllFilters}>
+            <ToolbarContent>
+              <ToolbarGroup>
+                <TenantStateFilter
+                  stateFilters={stateFilters}
+                  onToggle={toggleStateFilter}
+                  onClear={clearStateFilter}
                 />
-              </ToolbarItem>
-            </ToolbarGroup>
-          </ToolbarContent>
-        </Toolbar>
-        {filteredTenants.length === 0 ? (
-          <SubtleContent component="p">
-            {search
-              ? t('No tenants match your search.')
-              : t('No tenants yet. Register one to get started.')}
-          </SubtleContent>
-        ) : (
-          <Table aria-label={t('Tenants')} variant="compact">
-            <Thead>
-              <Tr>
-                <Th>{t('Tenant')}</Th>
-                <Th>{t('Status')}</Th>
-                <Th>{t('Primary domain')}</Th>
-                <Th>{t('Registered')}</Th>
-                <Th aria-label={t('Actions')} />
-              </Tr>
-            </Thead>
-            <Tbody>
-              {filteredTenants.map((tenant) => (
-                <Tr key={tenant.id}>
-                  <Td dataLabel={t('Tenant')}>
-                    <ResourceNameField resource={tenant} />
-                  </Td>
-                  <Td dataLabel={t('Status')}>
-                    <TenantStatusLabel state={tenant.status?.state} />
-                  </Td>
-                  <Td dataLabel={t('Primary domain')}>{tenant.spec?.domains?.[0] ?? '—'}</Td>
-                  <Td dataLabel={t('Registered')}>
-                    <Timestamp value={tenant.metadata?.creationTimestamp} />
-                  </Td>
-                  <Td dataLabel={t('Actions')} isActionCell>
-                    <TenantActionsMenu tenant={tenant} />
-                  </Td>
-                </Tr>
-              ))}
-            </Tbody>
-          </Table>
+                <TenantSetupFilter
+                  setupFilters={setupFilters}
+                  onToggle={toggleSetupFilter}
+                  onClear={clearSetupFilter}
+                  showBillingOption={setupBilling.configured}
+                  isBillingOptionDisabled={
+                    setupBilling.providerStatusIsLoading || setupBilling.isLoading
+                  }
+                />
+                <ToolbarFilter
+                  categoryName={t('Search')}
+                  labels={search ? [search] : undefined}
+                  deleteLabel={() => setSearch('')}
+                >
+                  <DebounceSearchInput
+                    placeholder={t('Search tenants')}
+                    value={search}
+                    onChange={(v) => setSearch(v)}
+                    resetKey={searchResetKey}
+                    aria-label={t('Search tenants')}
+                  />
+                </ToolbarFilter>
+              </ToolbarGroup>
+              <ToolbarGroup align={{ default: 'alignEnd' }}>
+                <ToolbarItem>
+                  <ViewSwitcher pageKey={TENANTS_VIEW_KEY} />
+                </ToolbarItem>
+              </ToolbarGroup>
+            </ToolbarContent>
+          </ListPageToolbar>
+        </StackItem>
+        {billing.isProviderUnavailable && (
+          <StackItem>
+            <BillingProviderUnavailableAlert />
+          </StackItem>
         )}
-      </ListPageBody>
+        <StackItem>
+          <ListPageBody isLoading={isLoading} error={pageError}>
+            {showEmptyState ? (
+              emptyState
+            ) : viewType === 'cards' ? (
+              <Gallery hasGutter minWidths={{ default: '300px' }} maxWidths={{ default: '1fr' }}>
+                {items.map((tenant) => (
+                  <GalleryItem key={tenant.id}>
+                    <TenantCard tenant={tenant} billing={billing} />
+                  </GalleryItem>
+                ))}
+              </Gallery>
+            ) : (
+              <TenantTable tenants={items} billing={billing} />
+            )}
+          </ListPageBody>
+        </StackItem>
+      </Stack>
     </ListPage>
   );
 };

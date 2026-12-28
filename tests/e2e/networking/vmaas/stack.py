@@ -7,13 +7,17 @@ on the object, so a failed wait leaves something for the fixture finalizer to cl
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
 from typing import Any, TypeVar
 
 import pytest
@@ -41,13 +45,19 @@ from tests.e2e.core.helpers import (
 )
 from tests.e2e.core.k8s_client import K8sClient
 from tests.e2e.core.osac_cli import OsacCLI
-from tests.e2e.core.runner import poll_until
+from tests.e2e.core.runner import poll_until, run
 from tests.e2e.core.wait_kinds import WaitResourceKind
 from tests.e2e.networking.cidrs import TENANT_SECOND_OCTETS, tenant_vn_cidr
 from tests.e2e.networking.teardown import teardown_sg, teardown_subnets, teardown_vnet, wait_owned_gone
-from tests.e2e.networking.vmaas import guest_ssh
+from tests.e2e.networking.vmaas import guest_ssh, ssh_helper
 
 T = TypeVar("T")
+
+
+def is_conformance_target() -> bool:
+    """True when the ordered networking suite runs as the conformance target."""
+    return os.environ.get("OSAC_CONFORMANCE_TARGET") == "1"
+
 
 # Local debugging only: set it to true to keep what the suite created after the run. No job sets it.
 KEEP_RESOURCES_ENV = "OSAC_E2E_KEEP_RESOURCES"
@@ -161,11 +171,15 @@ def poll_or_fail(
     kind: Kind | None = None,
     ids: dict[str, str] | None = None,
     refine_kind: Callable[[Kind], tuple[Kind, str]] | None = None,
+    retry_on_error: bool = True,
 ) -> T:
     """`poll_until`, with a timeout turned into a failure that carries a diagnosis.
 
     `kind` names what the timeout means (for example traffic-blocked) and `ids` the objects involved; without
     a kind the failure is a plain `pytest.fail`, which still classifies as stuck-state.
+
+    A failed or timed-out API or kubectl read is retried by default: on a live lab one blip must not fail a
+    wait, and a timeout still names the last error.
     """
     try:
         return poll_until(
@@ -174,6 +188,7 @@ def poll_or_fail(
             retries=retries,
             delay=delay,
             description=description,
+            retry_on_error=retry_on_error,
             resource_kind=resource_kind,
             resource_id=resource_id,
         )
@@ -209,10 +224,11 @@ def traffic_kind_for_guest(vm_namespace: str, vm_name: str, identity_file: str) 
     return refine
 
 
-def register_guest_snapshot(name: str, instances: list[dict[str, str]], identity_file: str) -> None:
-    """Add the guests in `instances` to the failure snapshot; the list is read at failure time."""
+def register_guest_snapshot(name: str, instances: list[dict[str, str]], identity_file: str | None) -> None:
+    """Register KubeVirt snapshots and guest snapshots when SSH credentials are available."""
 
     def runner_for(vm: dict[str, str]) -> Callable[[str, int], tuple[str, int]]:
+        assert identity_file is not None
         return lambda command, timeout: guest_ssh.ssh_guest_unchecked(
             vm_namespace=vm["vm_namespace"],
             vm_name=vm["cr"],
@@ -224,11 +240,77 @@ def register_guest_snapshot(name: str, instances: list[dict[str, str]], identity
     def guests() -> list[tuple[str, Callable[[str, int], tuple[str, int]]]]:
         return [(vm["name"], runner_for(vm)) for vm in list(instances) if vm.get("vm_namespace") and vm.get("cr")]
 
-    failure_snapshot.SOURCES.register(name, failure_snapshot.guest_source(guests), kinds=failure_snapshot.GUEST_KINDS)
+    if identity_file is not None:
+        failure_snapshot.SOURCES.register(
+            name, failure_snapshot.guest_source(guests), kinds=failure_snapshot.GUEST_KINDS
+        )
+    failure_snapshot.SOURCES.register(f"{name}-kubevirt", kubevirt_source(instances))
 
 
 def unregister_guest_snapshot(name: str) -> None:
     failure_snapshot.SOURCES.unregister(name)
+    failure_snapshot.SOURCES.unregister(f"{name}-kubevirt")
+
+
+# Local cap; queued sources also honor the snapshot's remaining budget.
+KUBEVIRT_SOURCE_BUDGET_S = 40
+
+
+def kubevirt_source(instances: list[dict[str, str]]) -> failure_snapshot.SourceFn:
+    """VMs, VMIs, events and virt-launcher logs of each VM namespace on the VM cluster.
+
+    The suite's teardown deletes these namespaces before the job collects logs, so a failure is the only moment
+    they can be read. The list is read at failure time.
+    """
+
+    def source(directory: Path, window: failure_snapshot.Window) -> None:
+        since = window.log_start.isoformat().replace("+00:00", "Z")
+        namespaces = sorted({vm["vm_namespace"] for vm in list(instances) if vm.get("vm_namespace")})
+        # Finish inside the snapshot budget: a source still running after it would write past the scrub.
+        deadline = time.monotonic() + KUBEVIRT_SOURCE_BUDGET_S
+        if window.deadline is not None:
+            deadline = min(deadline, window.deadline)
+        for namespace in namespaces:
+            reads = {
+                f"kubevirt-{namespace}-vms.json": ("get", "vm,vmi", "-n", namespace, "-o", "json"),
+                f"kubevirt-{namespace}-events.json": ("get", "events", "-n", namespace, "-o", "json"),
+                f"kubevirt-{namespace}-virt-launcher.txt": (
+                    "logs",
+                    "-n",
+                    namespace,
+                    "-l",
+                    "kubevirt.io=virt-launcher",
+                    "--all-containers",
+                    "--timestamps",
+                    f"--since-time={since}",
+                    "--tail=2000",
+                    "--prefix",
+                ),
+            }
+            for file_name, args in reads.items():
+                remaining = int(deadline - time.monotonic())
+                if remaining < 2:
+                    failure_snapshot.record_error(
+                        directory, f"kubevirt:{namespace}:{args[0]}", "skipped: budget used up"
+                    )
+                    continue
+                try:
+                    output = run(
+                        *ssh_helper.vm_cluster_args(),
+                        *args,
+                        timeout=min(failure_snapshot.SOURCE_COMMAND_TIMEOUT_S, remaining),
+                    )
+                    if file_name.endswith(".json"):
+                        # write_json drops user data, SSH key and password fields before writing.
+                        failure_snapshot.write_json(directory, file_name, json.loads(output))
+                    else:
+                        failure_snapshot.write_text(directory, file_name, output)
+                except Exception as exc:
+                    failure_snapshot.record_error(
+                        directory, f"kubevirt:{namespace}:{args[0]}", f"{type(exc).__name__}: {exc}"
+                    )
+
+    return source
 
 
 def create_network(
@@ -331,6 +413,8 @@ def create_vm(
         "vnet_id": network["vnet_id"],
     }
     instances.append(instance)
+    if external_ip_attachment:
+        instance["auto_external_ip"] = "true"
     instance["cr"] = wait_for_cr(k8s=k8s_hub_client, uuid=ci_id)
     return instance
 
@@ -363,12 +447,19 @@ def wait_for_vm(
 
 def delete_vm(*, client: GRPCClient, k8s_hub_client: K8sClient, instance: dict[str, str]) -> None:
     """Delete a ComputeInstance through the owning tenant's client; safe when it is already gone."""
+
+    def cr_gone() -> bool:
+        if is_conformance_target():
+            return k8s_hub_client.is_absent_by_label(
+                resource="computeinstance", label=f"osac.openshift.io/computeinstance-uuid={instance['id']}"
+            ) and (not instance.get("auto_external_ip") or client.automatic_external_ips_absent(instance["id"]))
+        return not instance.get("cr") or not k8s_hub_client.is_present(resource="computeinstance", name=instance["cr"])
+
     wait_owned_gone(
+        grpc=client,
         description=f"ComputeInstance {instance['name']} gone",
         api_gone=lambda: instance["id"] not in client.list_compute_instance_ids(),
-        cr_gone=lambda: (
-            not instance.get("cr") or not k8s_hub_client.is_present(resource="computeinstance", name=instance["cr"])
-        ),
+        cr_gone=cr_gone,
         delete=lambda: client.delete_compute_instance(ci_id=instance["id"]),
         retries=120,
         delay=5,
@@ -389,18 +480,31 @@ def delete_network(*, client: GRPCClient, k8s_hub_client: K8sClient, network: di
         teardown_sg(client, k8s_hub_client, {"sg_id": network["restricted_sg_id"], "vnet_name": network["vnet_name"]})
     teardown_sg(client, k8s_hub_client, network)
     teardown_subnets(client, k8s_hub_client, network)
-    teardown_vnet(client, k8s_hub_client, network)
+    teardown_vnet(
+        client,
+        k8s_hub_client,
+        network,
+        namespaces_gone=partial(guest_ssh.namespaces_gone, network["vnet_id"]) if is_conformance_target() else None,
+    )
     if helper_error is not None:
         raise helper_error
 
 
 def resolve_external_ip_pool(
-    *, private_grpc: GRPCClient, k8s_hub_client: K8sClient, name: str, cidr: str, record: dict[str, Any] | None = None
+    *,
+    private_grpc: GRPCClient,
+    k8s_hub_client: K8sClient,
+    name: str,
+    cidr: str,
+    record: dict[str, Any] | None = None,
+    require_existing: bool = False,
 ) -> dict[str, Any]:
     """Adopt the pool whose CIDRs are exactly `[cidr]`, or create it.
 
     Any other READY pool is not accepted: this suite needs the routed one. `record`, when given,
     is filled in place as soon as the ID is known, so a failed wait still leaves the ID to clean.
+    With `require_existing`, a missing pool is an error: conformance validates installation
+    capacity and must not create a shared pool that tenant defaults can keep alive.
     """
     pool = record if record is not None else {}
     items = private_grpc.call(service=f"{PRIVATE_API}.ExternalIPPools/List").get("items", [])
@@ -412,6 +516,11 @@ def resolve_external_ip_pool(
             wait_for_external_ip_pool_ready(k8s=k8s_hub_client, name=pool["cr"])
             wait_for_external_ip_pool_grpc_ready(private_grpc=private_grpc, pool_id=pool["id"])
         return pool
+    if require_existing:
+        raise RuntimeError(
+            "a READY ExternalIPPool with CIDRs ['" + cidr + "'] must exist before the run; "
+            "create it with an administrator kubeconfig"
+        )
     pool_id = private_grpc.create_external_ip_pool(name=name, cidrs=[cidr])
     pool.update(id=pool_id, cidr=cidr, owned=True)
     pool["cr"] = wait_for_external_ip_pool_cr(k8s=k8s_hub_client, uuid=pool_id)
@@ -438,11 +547,11 @@ def route_uses_default(route_get: str, default_route: str) -> bool:
 
 
 def assert_pool_routed(pool_cidr: str) -> None:
-    """Fail unless the pytest host has a specific route for the pool, not just its default route."""
+    """Fail unless the runner has a specific route for the pool, not just its default route."""
     first_host = str(next(ipaddress.ip_network(pool_cidr, strict=False).hosts()))
     message = (
-        f"pytest host has no route for ExternalIP pool {pool_cidr}; run pytest on the lab host "
-        "or set OSAC_EXTERNAL_IP_POOL_CIDR to a routed range"
+        f"the runner has no specific route for ExternalIP pool {pool_cidr}; configure a route "
+        "from the direct lab host or conformance container, or set OSAC_EXTERNAL_IP_POOL_CIDR to a routed range"
     )
     outputs: list[str] = []
     for command in (["ip", "-o", "route", "get", first_host], ["ip", "-o", "route", "show", "default"]):
@@ -453,6 +562,8 @@ def assert_pool_routed(pool_cidr: str) -> None:
         if result.returncode != 0:
             pytest.fail(f"{message} (`{' '.join(command)}` exited {result.returncode}: {result.stderr.strip()})")
         outputs.append(result.stdout)
+    if not outputs[0].strip():
+        pytest.fail(message)
     if route_uses_default(outputs[0], outputs[1]):
         pytest.fail(message)
 

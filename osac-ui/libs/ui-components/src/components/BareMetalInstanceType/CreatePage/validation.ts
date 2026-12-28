@@ -6,9 +6,10 @@ import {
   isKubernetesLabelKey,
   isKubernetesLabelValue,
 } from '@osac/ui-components/validation/kubernetes-label';
-import { positiveIntegerSchema } from '@osac/ui-components/validation/positive-integer';
+import { bigIntSchema, intSchema } from '@osac/ui-components/validation/number';
 import { resourceNameSchema } from '@osac/ui-components/validation/resource-name';
 
+import { BARE_METAL_CPU_ARCHITECTURES } from './bareMetalCpuArchitectures';
 import type { BareMetalInstanceTypeFormValues } from './values';
 import type { KeyValuePair } from '../../Form/KeyValueMapField';
 
@@ -55,14 +56,7 @@ const hostLabelSelectorSchema = (t: TFunction) => {
   });
 };
 
-const positiveBigIntSchema = (t: TFunction) =>
-  Yup.mixed<bigint>().test(
-    'positive-integer',
-    t('Must be greater than zero'),
-    (value) => value === undefined || value > 0n,
-  );
-
-export const getBareMetalInstanceTypeSchema = (t: TFunction) =>
+export const getBareMetalInstanceTypeSchema = (t: TFunction, isEdit = false) =>
   Yup.object({
     metadata: Yup.object({
       name: resourceNameSchema(t),
@@ -70,19 +64,26 @@ export const getBareMetalInstanceTypeSchema = (t: TFunction) =>
     spec: Yup.object({
       description: Yup.string(),
       cpu: Yup.object({
-        cores: positiveIntegerSchema(t).required(t('Cores are required')),
-        architecture: Yup.string().required(t('Architecture is required')),
+        cores: intSchema(t).required(t('Cores are required')),
+        architecture: isEdit
+          ? Yup.string()
+          : Yup.string()
+              .required(t('Architecture is required'))
+              .oneOf(
+                [...BARE_METAL_CPU_ARCHITECTURES],
+                t('Architecture must be amd64, arm64, or s390x'),
+              ),
         model: Yup.string(),
-        threadsPerCore: positiveIntegerSchema(t).required(t('Threads per core are required')),
+        threadsPerCore: intSchema(t).required(t('Threads per core are required')),
       }),
       memory: Yup.object({
-        totalGb: positiveBigIntSchema(t).required(t('Total (GB) is required')),
+        totalGb: bigIntSchema(t).required(t('Total (GB) is required')),
         type: Yup.string(),
       }),
       disks: Yup.array().of(
         Yup.object({
           type: Yup.string().required(t('Type is required')),
-          capacityGb: positiveBigIntSchema(t).required(t('Capacity (GB) is required')),
+          capacityGb: bigIntSchema(t).required(t('Capacity (GB) is required')),
           interface: Yup.string().required(t('Interface is required')),
         }),
       ),
@@ -91,7 +92,7 @@ export const getBareMetalInstanceTypeSchema = (t: TFunction) =>
           type: Yup.string().required(t('Type is required')),
           model: Yup.string().required(t('Model is required')),
           vendor: Yup.string(),
-          memoryGb: positiveIntegerSchema(t),
+          memoryGb: intSchema(t),
         }),
       ),
       networkPorts: Yup.array().of(

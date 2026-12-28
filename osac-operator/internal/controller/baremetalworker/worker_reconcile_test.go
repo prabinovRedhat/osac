@@ -27,10 +27,115 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/osac-project/osac/osac-operator/api/v1alpha1"
+	"github.com/osac-project/osac/osac-operator/internal/controller/assistedservice"
 	privatev1 "github.com/osac-project/osac/proto/gen/osac/private/v1"
 )
+
+var _ = It("permits terminal cleanup only for isolated worker read errors", func() {
+	readErr := status.Error(codes.Unavailable, "dependency read failed")
+	isolated := workerReadError{readErr}
+	Expect(isWorkerReadError(isolated)).To(BeTrue())
+	Expect(errors.Is(isolated, readErr)).To(BeTrue())
+	Expect(status.Code(isolated)).To(Equal(codes.Unavailable))
+	Expect(isWorkerReadError(readErr)).To(BeFalse())
+	Expect(isWorkerReadError(errors.Join(isolated, errWorkerObservationChanged))).To(BeFalse())
+	Expect(isWorkerReadError(errors.Join(isolated, errWorkerStatusUpdateFailed))).To(BeFalse())
+})
+
+var _ = Describe("Worker ClusterOrder event filtering", func() {
+	DescribeTable("admits worker inputs and ignores unrelated updates", func(change func(*v1alpha1.ClusterOrder), want bool) {
+		old := &v1alpha1.ClusterOrder{
+			Namespace: "workers", Labels: map[string]string{}, Annotations: map[string]string{}}
+		current := old.DeepCopy()
+		change(current)
+		filter := predicate.And(namespacePredicate("workers"), workerClusterOrderChangedPredicate())
+		Expect(filter.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: current})).To(Equal(want))
+		Expect(filter.Update(event.UpdateEvent{ObjectOld: current, ObjectNew: old})).To(Equal(want), "reverse transition")
+	},
+		Entry("generation", func(co *v1alpha1.ClusterOrder) {
+			co.Generation++
+		}, true),
+		Entry("deletion timestamp", func(co *v1alpha1.ClusterOrder) {
+			now := metav1.Now()
+			co.DeletionTimestamp = &now
+		}, true),
+		Entry("finalizers", func(co *v1alpha1.ClusterOrder) {
+			co.Finalizers = []string{bmWorkerFinalizer}
+		}, true),
+		Entry("Cluster UUID", func(co *v1alpha1.ClusterOrder) {
+			co.Labels[clusterOrderIDLabel] = "cluster"
+		}, true),
+		Entry("API DNS records published", func(co *v1alpha1.ClusterOrder) {
+			published := metav1.Now()
+			co.Status.APIDNSRecordsPublishedTime = &published
+		}, true),
+		Entry("network jobs", func(co *v1alpha1.ClusterOrder) {
+			co.Status.Jobs = []v1alpha1.NetworkJobStatus{{
+				Task: "publish_public_dns_api", Manager: v1alpha1.NetworkJobManagerNone,
+				State: v1alpha1.NetworkJobStateSucceeded,
+			}}
+		}, true),
+		Entry("tenant", func(co *v1alpha1.ClusterOrder) {
+			co.Annotations[tenantAnnotationKey] = "tenant"
+		}, true),
+		Entry("management state", func(co *v1alpha1.ClusterOrder) {
+			co.Annotations[managementStateAnnotation] = managementStateUnmanaged
+		}, true),
+		Entry("InfraEnv UID", func(co *v1alpha1.ClusterOrder) {
+			co.Annotations[infraEnvUIDAnnotation] = "uid"
+		}, true),
+		Entry("management publication condition", func(co *v1alpha1.ClusterOrder) {
+			co.SetStatusCondition(string(v1alpha1.ClusterOrderConditionManagementPublicationReady),
+				metav1.ConditionTrue, "published", "Published")
+		}, true),
+		Entry("cluster reference", func(co *v1alpha1.ClusterOrder) {
+			co.Status.ClusterReference = &v1alpha1.ClusterOrderClusterReferenceType{Namespace: "workload", HostedClusterName: "cluster"}
+		}, true),
+		Entry("workers", func(co *v1alpha1.ClusterOrder) {
+			co.Status.Workers = []v1alpha1.WorkerStatus{{Name: "worker", Phase: workerPhaseProvisioning}}
+		}, true),
+		Entry("AWX history", func(co *v1alpha1.ClusterOrder) {
+			co.Status.ProvisioningJobs = []v1alpha1.JobStatus{{JobID: "42"}}
+		}, false),
+		Entry("main controller condition", func(co *v1alpha1.ClusterOrder) {
+			co.SetStatusCondition("Progressing", metav1.ConditionTrue, "running job", "Provisioning")
+		}, false),
+		Entry("worker condition", func(co *v1alpha1.ClusterOrder) {
+			co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionFalse, "invalid JSON", reasonIgnitionInvalid)
+		}, false),
+		Entry("aggregate counts", func(co *v1alpha1.ClusterOrder) {
+			count := int32(1)
+			co.Status.DesiredWorkers, co.Status.CurrentWorkers, co.Status.ReadyWorkers = &count, &count, &count
+		}, false),
+		Entry("unrelated label", func(co *v1alpha1.ClusterOrder) {
+			co.Labels["example.com/label"] = "value"
+		}, false),
+		Entry("unrelated annotation", func(co *v1alpha1.ClusterOrder) {
+			co.Annotations["example.com/annotation"] = "value"
+		}, false),
+		Entry("resource version", func(co *v1alpha1.ClusterOrder) {
+			co.ResourceVersion = "2"
+		}, false),
+		Entry("unchanged object", func(*v1alpha1.ClusterOrder) {}, false),
+	)
+
+	DescribeTable("preserves lifecycle events within the configured namespace", func(namespace string, want bool) {
+		co := &v1alpha1.ClusterOrder{Namespace: namespace}
+		filter := predicate.And(namespacePredicate("workers"), workerClusterOrderChangedPredicate())
+		Expect(filter.Create(event.CreateEvent{Object: co})).To(Equal(want))
+		Expect(filter.Delete(event.DeleteEvent{Object: co})).To(Equal(want))
+		current := co.DeepCopy()
+		current.Generation++
+		Expect(filter.Update(event.UpdateEvent{ObjectOld: co, ObjectNew: current})).To(Equal(want))
+	},
+		Entry("worker namespace", "workers", true),
+		Entry("other namespace", "other", false),
+	)
+})
 
 // These public reconciles deliberately stop at the pull-secret gate. Identity and
 // Agent repair must already be durable, without allocation or provisioning.
@@ -76,7 +181,7 @@ var _ = It("returns after persisting the finalizer before observing resources", 
 
 var _ = It("returns after persisting identity repair before resolving prerequisites", func() {
 	r, fc, co := workerReadHarness()
-	co.Status.Workers[0].BareMetalInstance.ID = ""
+	co.Status.Workers[0].Instance.ID = ""
 	co.Status.Workers[0].Phase = workerPhaseProvisioning
 	Expect(r.Status().Update(context.Background(), co)).To(Succeed())
 	fc.listed = []*privatev1.BareMetalInstance{ownedBMIFixture(co, "recorded-bmi", "created-id")}
@@ -84,7 +189,7 @@ var _ = It("returns after persisting identity repair before resolving prerequisi
 	Expect(err).NotTo(HaveOccurred(), "repair entered missing pull-secret gate: result=%+v err=%v", res, err)
 	Expect(res.IsZero()).To(BeFalse(), "repair entered missing pull-secret gate: result=%+v err=%v", res, err)
 	Expect(r.apiReader.Get(context.Background(), client.ObjectKeyFromObject(co), co)).To(Succeed())
-	Expect(co.Status.Workers[0].BareMetalInstance.ID).To(Equal("created-id"), "repair not persisted before returning")
+	Expect(co.Status.Workers[0].Instance.ID).To(Equal("created-id"), "repair not persisted before returning")
 	Expect(fc.names).To(BeEmpty(), "repair not persisted before returning")
 })
 
@@ -101,10 +206,11 @@ var _ = Describe("Worker observation read budget", func() {
 			a := agentPhaseFixture("", false)
 			a.SetNamespace(co.Namespace)
 			a.SetLabels(map[string]string{infraEnvAgentLabel: co.Name + infraEnvNameSuffix})
-			_ = unstructured.SetNestedSlice(a.Object, []interface{}{map[string]interface{}{"macAddress": "aa"}}, "status", "inventory", "interfaces")
+			_ = unstructured.SetNestedSlice(a.Object, []any{map[string]any{"macAddress": "aa"}}, "status", "inventory", "interfaces")
 			Expect(r.Create(context.Background(), a)).To(Succeed())
-			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
-			Expect(err).To(HaveOccurred(), "expected pull-secret gate for unchanged observation")
+			res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 			wantGets := 0
 			if omitted {
 				wantGets = 1
@@ -143,7 +249,7 @@ var _ = It("BMI recovery rejects ambiguous names", func() {
 		Fail("adopted ambiguous name")
 	}
 	Expect(r.Get(context.Background(), client.ObjectKeyFromObject(co), co)).To(Succeed())
-	Expect(co.Status.Workers[0].BareMetalInstance.ID).To(Equal(""), "persisted ambiguous identity")
+	Expect(co.Status.Workers[0].Instance.ID).To(Equal(""), "persisted ambiguous identity")
 })
 var _ = Describe("Early Agent observation rejects concurrent worker state changes", func() {
 	for _, mutation := range []string{"appended", "failed", "history"} {
@@ -174,7 +280,7 @@ var _ = Describe("Early Agent observation rejects concurrent worker state change
 			labels[clusterOrderLabel] = co.Name
 			agentFixture.SetLabels(labels)
 			agents := &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*agentFixture}}
-			observed := indexWorkerBMIs([]*privatev1.BareMetalInstance{ownedBMIFixture(co, "recorded-bmi", "id")})
+			observed := indexWorkerBMIs(r, []*privatev1.BareMetalInstance{ownedBMIFixture(co, "recorded-bmi", "id")})
 			observed.agents = agents
 			workers, err := r.observeExistingWorkers(context.Background(), co, "tenant", observed)
 			Expect(err).NotTo(HaveOccurred())
@@ -241,8 +347,6 @@ var _ = It("stops on a conflict while persisting the final worker status", func(
 var _ = It("projects worker phases once per invocation", func() {
 	r, fc, co := workerReadHarness()
 	fc.listed = []*privatev1.BareMetalInstance{ownedBMIFixture(co, "recorded-bmi", "recorded-id")}
-	calls := 0
-	r.SetMACResolver(func(context.Context, string) []string { calls++; return nil })
 	observed, res, err := r.observeWorkerResources(context.Background(), co)
 	Expect(err).NotTo(HaveOccurred(), "observation: %+v %v", res, err)
 	Expect(res.IsZero()).To(BeTrue(), "observation: %+v %v", res, err)
@@ -254,19 +358,31 @@ var _ = It("projects worker phases once per invocation", func() {
 		}
 		Expect(r.apiReader.Get(context.Background(), client.ObjectKeyFromObject(co), co)).To(Succeed())
 	}
-	_, _, err = r.reconcileObservedAgents(context.Background(), co, co.Status.Workers, observed)
+	projected := append([]v1alpha1.WorkerStatus(nil), co.Status.Workers...)
+	Expect(projected).To(HaveLen(1))
+	Expect(projected[0].Phase).To(Equal(workerPhaseWaitingForAgent))
+	agent := agentPhaseFixture(projected[0].Name, true)
+	agent.SetNamespace(co.Namespace)
+	labels := agent.GetLabels()
+	labels[clusterOrderLabel] = co.Name
+	agent.SetLabels(labels)
+	observed.agents.Items = []unstructured.Unstructured{*agent}
+	reprojected, err := projectAgentWorkerPhases(co, projected, observed.agents)
 	Expect(err).NotTo(HaveOccurred())
-	Expect(calls).To(Equal(1), "phase MAC resolutions=%d, want exactly one projection", calls)
+	Expect(reprojected[0].Phase).To(Equal(workerPhaseReady))
+	converged, _, err := r.reconcileObservedAgents(context.Background(), co, co.Status.Workers, observed)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(converged).To(Equal(projected), "the action stage re-derived worker phases")
 })
 
-var _ = It("isolates invocation-local MAC resolvers and honors configured overrides", func() {
+var _ = It("isolates invocation-local MAC observations", func() {
 	ctx := context.Background()
 	r := &Reconciler{}
 	bmi := func(mac string) *privatev1.BareMetalInstance {
 		return privatev1.BareMetalInstance_builder{Id: "same-id", Status: privatev1.BareMetalInstanceStatus_builder{Hardware: privatev1.BareMetalHardware_builder{Nics: []*privatev1.BareMetalNICStatus{privatev1.BareMetalNICStatus_builder{Mac: mac}.Build()}}.Build()}.Build()}.Build()
 	}
-	first := indexWorkerBMIs([]*privatev1.BareMetalInstance{bmi("first")})
-	second := indexWorkerBMIs([]*privatev1.BareMetalInstance{bmi("second")})
+	first := indexWorkerBMIs(r, []*privatev1.BareMetalInstance{bmi("first")})
+	second := indexWorkerBMIs(r, []*privatev1.BareMetalInstance{bmi("second")})
 	var wg sync.WaitGroup
 	for _, tt := range []struct {
 		o    *workerObservation
@@ -277,33 +393,26 @@ var _ = It("isolates invocation-local MAC resolvers and honors configured overri
 			defer GinkgoRecover()
 
 			defer wg.Done()
-			resolve := r.workerMACResolver(tt.o)
+			workers := []v1alpha1.WorkerStatus{newWorkerStatus("standard", "standard", "slot", "same-id", workerPhaseWaitingForAgent)}
 			for range 100 {
-				if got := resolve(ctx, "same-id"); !reflect.DeepEqual(got, []string{tt.want}) {
+				if got := r.observeWorkerMACs(ctx, workers, tt.o)["slot"]; !reflect.DeepEqual(got, []string{tt.want}) {
 					Fail(fmt.Sprintf("cross-invocation MACs=%v want=%s", got, tt.want))
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	Expect(r.macResolver).To(BeNil(), "observation mutated shared resolver")
-	r.SetMACResolver(func(context.Context, string) []string { return []string{"override"} })
-	if got := r.workerMACResolver(first)(ctx, "same-id"); !reflect.DeepEqual(got, []string{"override"}) {
-		Fail(fmt.Sprintf("override ignored: %v", got))
-	}
 })
 var _ = It("caches unknown evidence from the fallback BMI Get", func() {
 	r, fc, co := bmiStageHarness(workerPhaseWaitingForAgent, "missing")
 	fc.getErr = status.Error(codes.Internal, "unknown ownership")
-	o := indexWorkerBMIs(nil)
+	o := indexWorkerBMIs(r, nil)
 	o.agents = &unstructured.UnstructuredList{}
 	if _, err := r.observeExistingWorkers(context.Background(), co, "tenant", o); err == nil {
 		Fail("unknown ownership permitted convergence")
 	}
-	r.macResolver = nil
-	resolve := r.workerMACResolver(o)
 	for range 3 {
-		if got := resolve(context.Background(), "missing"); len(got) != 0 {
+		if got := r.observeWorkerMACs(context.Background(), co.Status.Workers, o)["slot"]; len(got) != 0 {
 			Fail("unknown evidence produced MACs")
 		}
 	}
@@ -345,9 +454,9 @@ var _ = It("cleans up workers without image or ignition prerequisites", func() {
 
 	// Cleanup proceeds on the next invocation even though the missing pull secret
 	// is still reported, and it never fetches discovery ignition.
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)}); err == nil {
-		Fail("missing pull secret was not reported")
-	}
+	res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(res.RequeueAfter).To(Equal(teardownRequeueInterval))
 	Expect(blocked.deletes).To(HaveLen(1), "cleanup did not request BMI deletion: %v", blocked.deletes)
 	Expect(blocked.deletes[0]).To(Equal("excess-id"), "cleanup did not request BMI deletion: %v", blocked.deletes)
 	Expect(ignition.calls).To(Equal(0), "cleanup fetched ignition or created a BMI: ignition=%d creates=%v", ignition.calls, blocked.names)
@@ -376,7 +485,7 @@ var _ = It("binds an Agent while another worker waits for its retry", func() {
 	agent := agentPhaseFixture("binding-bmi", true)
 	agent.SetNamespace(co.Namespace)
 	agent.SetLabels(map[string]string{workerNameLabel: "binding-bmi", clusterOrderLabel: co.Name})
-	Expect(unstructured.SetNestedSlice(agent.Object, []interface{}{map[string]interface{}{"macAddress": "aa:bb:cc:dd:ee:01"}}, "status", "inventory", "interfaces")).To(Succeed())
+	Expect(unstructured.SetNestedSlice(agent.Object, []any{map[string]any{"macAddress": "aa:bb:cc:dd:ee:01"}}, "status", "inventory", "interfaces")).To(Succeed())
 	Expect(r.Create(ctx, agent)).To(Succeed())
 	// The first invocation projects the labeled Agent to Ready while the other
 	// worker still waits for its retry; the second performs its pending cleanup.
@@ -392,7 +501,7 @@ var _ = It("binds an Agent while another worker waits for its retry", func() {
 	if got := workerByName(co.Status.Workers, "binding-bmi"); got == nil || got.Phase != workerPhaseReady {
 		Fail(fmt.Sprintf("binding did not converge past the pending retry: %+v", co.Status.Workers))
 	}
-	if got := workerByName(co.Status.Workers, "failed-bmi"); got == nil || got.Phase != workerPhaseFailed || got.BareMetalInstance.ID != "failed-id" {
+	if got := workerByName(co.Status.Workers, "failed-bmi"); got == nil || got.Phase != workerPhaseFailed || got.Instance.ID != "failed-id" {
 		Fail(fmt.Sprintf("pending retry lost its recorded incarnation: %+v", co.Status.Workers))
 	}
 	Expect(fc.deletes).To(Equal([]string{"failed-id"}), "pending cleanup deletes=%v, want the failed incarnation only", fc.deletes)
@@ -433,9 +542,10 @@ var _ = It("makes independent progress across mixed worker states", func() {
 		agent := agentPhaseFixture(name, true)
 		agent.SetName(name + "-agent")
 		agent.SetNamespace(co.Namespace)
+		agent.SetUID(types.UID(name + "-agent-uid"))
 		agent.SetLabels(map[string]string{workerNameLabel: name, clusterOrderLabel: co.Name})
 		mac := "aa:bb:cc:dd:ee:0" + string(rune('2'+i))
-		Expect(unstructured.SetNestedSlice(agent.Object, []interface{}{map[string]interface{}{"macAddress": mac}}, "status", "inventory", "interfaces")).To(Succeed())
+		Expect(unstructured.SetNestedSlice(agent.Object, []any{map[string]any{"macAddress": mac}}, "status", "inventory", "interfaces")).To(Succeed())
 		Expect(r.Create(ctx, agent)).To(Succeed())
 	}
 	for range 4 {
@@ -456,7 +566,7 @@ var _ = It("makes independent progress across mixed worker states", func() {
 	delayed := workerByName(co.Status.Workers, "pending-bmi")
 	Expect(delayed).NotTo(BeNil(), "delayed worker lost its recorded incarnation: %+v", delayed)
 	Expect(delayed.Phase).To(Equal(workerPhaseFailed), "delayed worker lost its recorded incarnation: %+v", delayed)
-	Expect(delayed.BareMetalInstance.ID).To(Equal("pending-id"), "delayed worker lost its recorded incarnation: %+v", delayed)
+	Expect(delayed.Instance.ID).To(Equal("pending-id"), "delayed worker lost its recorded incarnation: %+v", delayed)
 	Expect(fc.deletes).ToNot(BeEmpty(), "pending cleanup was starved by unrelated progress")
 	if deadline := r.workerRecheckDeadline(co.Status.Workers, time.Now()); deadline.RequeueAfter <= 0 {
 		Fail(fmt.Sprintf("no bounded recheck for the delayed worker: %+v", deadline))
@@ -466,7 +576,7 @@ var _ = It("makes independent progress across mixed worker states", func() {
 var _ = It("persists the worker summary before checking Create prerequisites", func() {
 	ctx := context.Background()
 	r, base, co := workerReadHarness()
-	imageErr := status.Error(codes.NotFound, "disk image unavailable")
+	imageErr := status.Error(codes.Internal, "disk image lookup failed")
 	blocked := &r04PrereqClient{workerReadClient: base, imageErr: imageErr}
 	r.fulfillment = blocked
 	r.ignition = &countingIgnition{}
@@ -481,7 +591,7 @@ var _ = It("persists the worker summary before checking Create prerequisites", f
 	co.Status.ReadyWorkers = &stale
 	Expect(r.Status().Update(ctx, co)).To(Succeed())
 	// The fixture InfraEnv is the object production creates: owned by this order.
-	r07CreateInfraEnv(r, r07InfraEnv(r, co, "infra-uid", "http://ignition.test"))
+	createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
 	co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionTrue, "ready", reasonInfraEnvReady)
 	Expect(r.Status().Update(ctx, co)).To(Succeed())
 	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
@@ -579,19 +689,18 @@ func r07Harness(phase string) (*Reconciler, *workerReadClient, *v1alpha1.Cluster
 	return r, fc, co
 }
 
-// r07InfraEnv builds the object production creates: deterministic name, controller
+// workerInfraEnvFixture builds the object production creates: deterministic name, controller
 // owner reference to the ClusterOrder, and optional boot-artifact evidence.
-func r07InfraEnv(r *Reconciler, owner *v1alpha1.ClusterOrder, uid, ignitionURL string) *unstructured.Unstructured {
+func workerInfraEnvFixture(r *Reconciler, owner *v1alpha1.ClusterOrder, uid, ignitionURL string) *unstructured.Unstructured {
 	GinkgoHelper()
-	return r07InfraEnvNamed(r, owner, owner.Name+infraEnvNameSuffix, uid, ignitionURL)
+	return namedWorkerInfraEnvFixture(r, owner, owner.Name+infraEnvNameSuffix, uid, ignitionURL)
 }
 
-// r07InfraEnvNamed builds a controlled InfraEnv under an explicit name, so a
+// namedWorkerInfraEnvFixture builds a controlled InfraEnv under an explicit name, so a
 // same-name object controlled by a different ClusterOrder can be forged.
-func r07InfraEnvNamed(r *Reconciler, owner *v1alpha1.ClusterOrder, name, uid, ignitionURL string) *unstructured.Unstructured {
+func namedWorkerInfraEnvFixture(r *Reconciler, owner *v1alpha1.ClusterOrder, name, uid, ignitionURL string) *unstructured.Unstructured {
 	GinkgoHelper()
-	infra := &unstructured.Unstructured{}
-	infra.SetGroupVersionKind(infraEnvGVK)
+	infra := assistedservice.NewInfraEnvObject()
 	infra.SetName(name)
 	infra.SetNamespace(owner.Namespace)
 	if uid != "" {
@@ -606,7 +715,7 @@ func r07InfraEnvNamed(r *Reconciler, owner *v1alpha1.ClusterOrder, name, uid, ig
 	return infra
 }
 
-func r07CreateInfraEnv(r *Reconciler, infra *unstructured.Unstructured) {
+func createWorkerInfraEnv(r *Reconciler, infra *unstructured.Unstructured) {
 	GinkgoHelper()
 	Expect(r.Create(context.Background(), infra)).To(Succeed())
 }
@@ -616,7 +725,7 @@ func r07CreateInfraEnv(r *Reconciler, infra *unstructured.Unstructured) {
 func r07InfraEnvObjects(r *Reconciler, co *v1alpha1.ClusterOrder) []unstructured.Unstructured {
 	GinkgoHelper()
 	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(infraEnvGVK)
+	list.SetGroupVersionKind(assistedservice.InfraEnvGroupVersionKind())
 	Expect(r.List(context.Background(), list, client.InNamespace(co.Namespace))).To(Succeed())
 	var found []unstructured.Unstructured
 	for i := range list.Items {
@@ -649,7 +758,7 @@ var _ = It("derives InfraEnv lookup from resource evidence rather than the Ready
 				}
 				var created []unstructured.Unstructured
 				if present {
-					r07CreateInfraEnv(r, r07InfraEnv(r, co, "infra-uid", ""))
+					createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", ""))
 					created = r07InfraEnvObjects(r, co)
 					Expect(created).To(HaveLen(1), "fixture InfraEnv objects=%d", len(created))
 				}
@@ -686,16 +795,15 @@ var _ = It("rejects an existing InfraEnv owned by another cluster", func() {
 	ctx := context.Background()
 	for name, build := range map[string]func(r *Reconciler, co *v1alpha1.ClusterOrder) *unstructured.Unstructured{
 		"ownerless": func(_ *Reconciler, co *v1alpha1.ClusterOrder) *unstructured.Unstructured {
-			infra := &unstructured.Unstructured{}
-			infra.SetGroupVersionKind(infraEnvGVK)
-			infra.SetName(co.Name + infraEnvNameSuffix)
+			infra := assistedservice.NewInfraEnvObject()
+			infra.SetName(assistedservice.InfraEnvName(co.Name))
 			infra.SetNamespace(co.Namespace)
 			infra.SetUID("foreign-uid")
 			return infra
 		},
 		"other ClusterOrder": func(r *Reconciler, co *v1alpha1.ClusterOrder) *unstructured.Unstructured {
-			foreign := &v1alpha1.ClusterOrder{ObjectMeta: metav1.ObjectMeta{Name: "other-order", Namespace: co.Namespace, UID: "other-uid"}}
-			return r07InfraEnvNamed(r, foreign, co.Name+infraEnvNameSuffix, "foreign-uid", "http://ignition.test")
+			foreign := &v1alpha1.ClusterOrder{Name: "other-order", Namespace: co.Namespace, UID: "other-uid"}
+			return namedWorkerInfraEnvFixture(r, foreign, co.Name+infraEnvNameSuffix, "foreign-uid", "http://ignition.test")
 		},
 	} {
 		By(name)
@@ -704,7 +812,7 @@ var _ = It("rejects an existing InfraEnv owned by another cluster", func() {
 			ignition := &countingIgnition{}
 			r.ignition = ignition
 			foreign := build(r, co)
-			r07CreateInfraEnv(r, foreign)
+			createWorkerInfraEnv(r, foreign)
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
 			Expect(err).To(HaveOccurred(), "err=%v, want a foreign-owner error", err)
 			Expect(strings.Contains(err.Error(), "not controlled by ClusterOrder")).To(BeTrue(), "err=%v, want a foreign-owner error", err)
@@ -723,12 +831,11 @@ var _ = It("rejects an existing InfraEnv owned by another cluster", func() {
 // validates namespace, controller kind, name and (when recorded) the ClusterOrder
 // incarnation UID, so only this order's own object is consumed as evidence.
 var _ = It("rejects foreign InfraEnv owner references", func() {
-	order := &v1alpha1.ClusterOrder{ObjectMeta: metav1.ObjectMeta{Name: "order", Namespace: "ns", UID: "order-uid"}}
+	order := &v1alpha1.ClusterOrder{Name: "order", Namespace: "ns", UID: "order-uid"}
 	controller := true
 	infraEnv := func(kind, name string, uid types.UID, namespace string) *unstructured.Unstructured {
-		infra := &unstructured.Unstructured{}
-		infra.SetGroupVersionKind(infraEnvGVK)
-		infra.SetName(order.Name + infraEnvNameSuffix)
+		infra := assistedservice.NewInfraEnvObject()
+		infra.SetName(assistedservice.InfraEnvName(order.Name))
 		infra.SetNamespace(namespace)
 		if kind != "" {
 			infra.SetOwnerReferences([]metav1.OwnerReference{{
@@ -767,7 +874,7 @@ func r07StaleOrder() (*Reconciler, *workerReadClient, *v1alpha1.ClusterOrder) {
 	Expect(r.Update(ctx, co)).To(Succeed())
 	co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionTrue, "ready", reasonInfraEnvReady)
 	Expect(r.Status().Update(ctx, co)).To(Succeed())
-	r07CreateInfraEnv(r, r07InfraEnv(r, co, "new", "http://ignition.test"))
+	createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "new", "http://ignition.test"))
 	return r, fc, co
 }
 
@@ -786,45 +893,45 @@ func (c *r07AnnotationPatchFault) Patch(ctx context.Context, obj client.Object, 
 	return c.Client.Patch(ctx, obj, p, opts...)
 }
 
-// r07IgnitionScripted returns fixed ignition bytes and an optional fetch failure for
+// ignitionFetcherStub returns fixed ignition bytes and an optional fetch failure for
 // the create stage's input path.
-type r07IgnitionScripted struct {
+type ignitionFetcherStub struct {
 	calls int
 	body  []byte
 	err   error
 }
 
-func (i *r07IgnitionScripted) FetchIgnition(context.Context, string) ([]byte, error) {
+func (i *ignitionFetcherStub) FetchIgnition(context.Context, string) ([]byte, error) {
 	i.calls++
 	return i.body, i.err
 }
 
-// r07CountingStatusClient counts optimistic status patches so a stable order can
+// statusPatchCountingClient counts optimistic status patches so a stable order can
 // prove it writes no status at all.
-type r07CountingStatusClient struct {
+type statusPatchCountingClient struct {
 	client.Client
 	patches int
 }
 
-func (c *r07CountingStatusClient) Status() client.SubResourceWriter {
-	return &r07CountingStatusWriter{SubResourceWriter: c.Client.Status(), c: c}
+func (c *statusPatchCountingClient) Status() client.SubResourceWriter {
+	return &statusPatchCountingWriter{SubResourceWriter: c.Client.Status(), c: c}
 }
 
-type r07CountingStatusWriter struct {
+type statusPatchCountingWriter struct {
 	client.SubResourceWriter
-	c *r07CountingStatusClient
+	c *statusPatchCountingClient
 }
 
-func (w *r07CountingStatusWriter) Patch(ctx context.Context, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+func (w *statusPatchCountingWriter) Patch(ctx context.Context, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
 	w.c.patches++
 	return w.SubResourceWriter.Patch(ctx, obj, p, opts...)
 }
 
-// r07CreateHarness builds an order with no workers and a pull secret, so a BMI
+// workerCreationHarness builds an order with no workers and a pull secret, so a BMI
 // create is due as soon as the InfraEnv's discovery ignition resolves. Callers
 // place the InfraEnv evidence they want observed and then drive explicit
 // invocations.
-func r07CreateHarness() (*Reconciler, *workerReadClient, *v1alpha1.ClusterOrder) {
+func workerCreationHarness() (*Reconciler, *workerReadClient, *v1alpha1.ClusterOrder) {
 	GinkgoHelper()
 	ctx := context.Background()
 	r, fc, co := workerReadHarness()
@@ -836,47 +943,224 @@ func r07CreateHarness() (*Reconciler, *workerReadClient, *v1alpha1.ClusterOrder)
 	fc.bmis = nil
 	// The unit harness has no ignition fetcher; default to a valid empty artifact so
 	// an invocation never depends on a case's scripted fetcher.
-	r.ignition = &r07IgnitionScripted{body: []byte(`{}`)}
+	r.ignition = &ignitionFetcherStub{body: []byte(`{}`)}
 	return r, fc, co
 }
 
-// Only fetched, JSON-valid
-// discovery ignition authorizes a BMI create. A missing URL waits, and a fetch or
-// validation failure is reported without creating anything.
-var _ = It("does not create a BMI from invalid ignition", func() {
-	ctx := context.Background()
-	cases := map[string]struct {
-		ignitionURL string
-		body        []byte
-		fetchErr    error
-		wantErr     string
-	}{
-		"missing URL":   {wantErr: ""},
-		"invalid JSON":  {ignitionURL: "http://ignition.test", body: []byte("not-json"), wantErr: "not valid JSON"},
-		"fetch failure": {ignitionURL: "http://ignition.test", fetchErr: errors.New("tls: bad certificate"), wantErr: "fetching discovery ignition"},
-	}
-	for name, tc := range cases {
-		By(name)
-		func() {
-			r, fc, co := r07CreateHarness()
-			r07CreateInfraEnv(r, r07InfraEnv(r, co, "infra-uid", tc.ignitionURL))
-			ignition := &r07IgnitionScripted{body: tc.body, err: tc.fetchErr}
-			r.ignition = ignition
-			// A create is due (one requested node, no reserved slot): only validated
-			// ignition bytes may produce one, and the missing URL holds instead.
-			for i := range 2 {
-				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
-				switch {
-				case tc.wantErr == "":
-					Expect(err).ToNot(HaveOccurred(), "invocation %d: err=%v, want a bounded wait for the missing URL", i, err)
-				case err == nil || !strings.Contains(err.Error(), tc.wantErr):
-					Fail(fmt.Sprintf("invocation %d: err=%v, want %q", i, err, tc.wantErr))
-				}
-			}
-			Expect(fc.names).To(BeEmpty(), "unenforceable ignition authorized a BMI create: %v", fc.names)
-			Expect(tc.ignitionURL == "" && ignition.calls != 0).To(BeFalse(), "missing URL was fetched anyway: %d call(s)", ignition.calls)
-		}()
-	}
+type workerImageClient struct {
+	*workerReadClient
+}
+
+func (c *workerImageClient) GetClusterVersion(context.Context, string) (*privatev1.ClusterVersion, error) {
+	return privatev1.ClusterVersion_builder{
+		Id: "cv",
+		Spec: privatev1.ClusterVersionSpec_builder{
+			DiskImage: privatev1.DiskImageReference_builder{Id: "image"}.Build(),
+		}.Build(),
+	}.Build(), nil
+}
+
+func (c *workerImageClient) GetDiskImage(context.Context, string) (*privatev1.DiskImage, error) {
+	return privatev1.DiskImage_builder{Id: "image"}.Build(), nil
+}
+
+var _ = Describe("Worker discovery ignition prerequisites", func() {
+	It("does not hot-loop an overdue retry while its ignition is invalid", func() {
+		ctx := context.Background()
+		r, fc, co := workerCreationHarness()
+		due := metav1.NewTime(time.Now().Add(-time.Minute))
+		w := newWorkerStatus("standard", "standard", "retrying", "", workerPhaseFailed)
+		w.NextRetryTime = &due
+		co.Status.Workers = []v1alpha1.WorkerStatus{w}
+		Expect(r.Status().Update(ctx, co)).To(Succeed())
+		createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
+		r.ignition = &ignitionFetcherStub{body: []byte("not-json")}
+
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(infraEnvRequeueInterval))
+		Expect(fc.names).To(BeEmpty())
+	})
+
+	It("waits for a discovery ignition URL before creating a BMI", func() {
+		ctx := context.Background()
+		r, fc, co := workerCreationHarness()
+		co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionTrue, "previously fetched", reasonInfraEnvReady)
+		Expect(r.Status().Update(ctx, co)).To(Succeed())
+		createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", ""))
+		ignition := &ignitionFetcherStub{}
+		r.ignition = ignition
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(infraEnvRequeueInterval))
+		Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+		cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonIgnitionPending))
+		Expect(fc.names).To(BeEmpty())
+		Expect(ignition.calls).To(BeZero())
+	})
+
+	It("clears the stale pending condition once the discovery ignition URL is published", func() {
+		ctx := context.Background()
+		r, fc, co := workerCreationHarness()
+		co.Spec.SupportsAutomaticCaaSEndpoints = true
+		Expect(r.Update(ctx, co)).To(Succeed())
+		r.NetworkingProvisioningEnabled = true
+		co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionFalse,
+			reasonIgnitionPendingMessage, reasonIgnitionPending)
+		Expect(r.Status().Update(ctx, co)).To(Succeed())
+		infra := workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test")
+		createWorkerInfraEnv(r, infra)
+
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+		cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionUnknown))
+		Expect(cond.Reason).To(Equal(reasonIgnitionPending))
+		Expect(cond.Message).To(Equal(reasonIgnitionPublishedMessage))
+		Expect(fc.names).To(BeEmpty(), "management publication gate should still block BMI creation")
+
+		// If the URL disappears again, the current pending evidence is restored.
+		Expect(r.Get(ctx, client.ObjectKeyFromObject(infra), infra)).To(Succeed())
+		unstructured.RemoveNestedField(infra.Object, "status", "bootArtifacts", "discoveryIgnitionURL")
+		Expect(r.Update(ctx, infra)).To(Succeed())
+		_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+		cond = apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonIgnitionPending))
+		Expect(cond.Message).To(Equal(reasonIgnitionPendingMessage))
+	})
+
+	DescribeTable("preserves other InfraEnv conditions when the discovery ignition URL is published",
+		func(status metav1.ConditionStatus, reason, message string) {
+			ctx := context.Background()
+			r, fc, co := workerCreationHarness()
+			co.Spec.SupportsAutomaticCaaSEndpoints = true
+			Expect(r.Update(ctx, co)).To(Succeed())
+			r.NetworkingProvisioningEnabled = true
+			co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, status, message, reason)
+			Expect(r.Status().Update(ctx, co)).To(Succeed())
+			createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+			cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(status))
+			Expect(cond.Reason).To(Equal(reason))
+			Expect(cond.Message).To(Equal(message))
+			Expect(fc.names).To(BeEmpty())
+		},
+		Entry("validated Ready", metav1.ConditionTrue, reasonInfraEnvReady, "discovery ignition fetched"),
+		Entry("invalid ignition", metav1.ConditionFalse, reasonIgnitionInvalid, "discovery ignition is not valid JSON"),
+		Entry("unrelated pending evidence", metav1.ConditionFalse, reasonIgnitionPending, "other pending evidence"),
+	)
+
+	DescribeTable("does not overwrite newer InfraEnvReady evidence from a stale observation",
+		func(status metav1.ConditionStatus, reason, message string) {
+			ctx := context.Background()
+			r, _, co := workerCreationHarness()
+			co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, status, message, reason)
+			Expect(r.Status().Update(ctx, co)).To(Succeed())
+			infra := workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test")
+			createWorkerInfraEnv(r, infra)
+
+			stale := co.DeepCopy()
+			stale.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionFalse,
+				reasonIgnitionPendingMessage, reasonIgnitionPending)
+			Expect(r.deriveInfraEnvCondition(ctx, stale, infra)).To(Succeed())
+
+			Expect(r.Get(ctx, client.ObjectKeyFromObject(co), co)).To(Succeed())
+			cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+			Expect(cond).NotTo(BeNil())
+			Expect(cond.Status).To(Equal(status))
+			Expect(cond.Reason).To(Equal(reason))
+			Expect(cond.Message).To(Equal(message))
+		},
+		Entry("validated Ready", metav1.ConditionTrue, reasonInfraEnvReady, "discovery ignition fetched"),
+		Entry("invalid ignition", metav1.ConditionFalse, reasonIgnitionInvalid, "discovery ignition is not valid JSON"),
+	)
+
+	DescribeTable("returns fetch errors without creating a BMI", func(fetchErr error) {
+		ctx := context.Background()
+		r, fc, co := workerCreationHarness()
+		createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
+		r.ignition = &ignitionFetcherStub{err: fetchErr}
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
+		Expect(err).To(MatchError(fetchErr))
+		Expect(res.IsZero()).To(BeTrue())
+		Expect(fc.names).To(BeEmpty())
+	},
+		Entry("fetch failure", errors.New("tls: bad certificate")),
+		Entry("fetch timeout", context.DeadlineExceeded),
+	)
+
+	It("recovers on retry when its invalid-ignition condition updates are filtered", func() {
+		ctx := context.Background()
+		r, fc, co := workerCreationHarness()
+		r.fulfillment = &workerImageClient{workerReadClient: fc}
+		co.Annotations[infraEnvUIDAnnotation] = "infra-uid"
+		Expect(r.Update(ctx, co)).To(Succeed())
+		co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionTrue, "previously fetched", reasonInfraEnvReady)
+		Expect(r.Status().Update(ctx, co)).To(Succeed())
+		createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
+		ignition := &ignitionFetcherStub{body: []byte("not-json")}
+		r.ignition = ignition
+		request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)}
+		filter := workerClusterOrderChangedPredicate()
+
+		before := co.DeepCopy()
+		res, err := r.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(30 * time.Second))
+		Expect(r.Get(ctx, request.NamespacedName, co)).To(Succeed())
+		Expect(filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: co})).To(BeFalse())
+		cond := apimeta.FindStatusCondition(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		Expect(cond.Reason).To(Equal(reasonIgnitionInvalid))
+		Expect(cond.Message).To(Equal("discovery ignition is not valid JSON"))
+		Expect(fc.names).To(BeEmpty())
+
+		counter := &statusPatchCountingClient{Client: r.Client}
+		r.Client = counter
+		res, err = r.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.RequeueAfter).To(Equal(30 * time.Second))
+		Expect(counter.patches).To(BeZero(), "unchanged blocked evidence wrote status")
+
+		// Only the external response changes; explicit calls represent scheduled retries.
+		ignition.body = []byte(`{"ignition":{"version":"3.2.0"}}`)
+		res, err = r.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res).To(Equal(workerBoundaryRequeue()))
+		Expect(r.Get(ctx, request.NamespacedName, co)).To(Succeed())
+		Expect(co.Status.Workers).To(HaveLen(1))
+		Expect(co.Status.Workers[0].CreateState).To(Equal(v1alpha1.WorkerCreateStateReserved))
+		Expect(apimeta.IsStatusConditionTrue(co.Status.Conditions, v1alpha1.ConditionInfraEnvReady)).To(BeTrue())
+
+		_, err = r.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fc.names).To(HaveLen(1))
+		Expect(fc.reservationMissing).To(BeFalse())
+	})
+
+	It("preserves condition-write errors for invalid ignition", func() {
+		r, _, co := workerCreationHarness()
+		r.ignition = &ignitionFetcherStub{body: []byte("not-json")}
+		r.Client = &bmiConflictClient{Client: r.Client, beforePatch: func() {}}
+		_, res, err := r.fetchDiscoveryIgnition(context.Background(), co, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
+		Expect(apierrors.IsConflict(err)).To(BeTrue())
+		Expect(res.IsZero()).To(BeTrue())
+	})
 })
 
 // A same-name object this
@@ -884,10 +1168,10 @@ var _ = It("does not create a BMI from invalid ignition", func() {
 // create is due.
 var _ = It("does not create a BMI from a foreign InfraEnv", func() {
 	ctx := context.Background()
-	r, fc, co := r07CreateHarness()
-	foreign := &v1alpha1.ClusterOrder{ObjectMeta: metav1.ObjectMeta{Name: "other-order", Namespace: co.Namespace, UID: "other-uid"}}
-	r07CreateInfraEnv(r, r07InfraEnvNamed(r, foreign, co.Name+infraEnvNameSuffix, "foreign-uid", "http://ignition.test"))
-	ignition := &r07IgnitionScripted{body: []byte(`{}`)}
+	r, fc, co := workerCreationHarness()
+	foreign := &v1alpha1.ClusterOrder{Name: "other-order", Namespace: co.Namespace, UID: "other-uid"}
+	createWorkerInfraEnv(r, namedWorkerInfraEnvFixture(r, foreign, co.Name+infraEnvNameSuffix, "foreign-uid", "http://ignition.test"))
+	ignition := &ignitionFetcherStub{body: []byte(`{}`)}
 	r.ignition = ignition
 	for range 2 {
 		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)})
@@ -904,7 +1188,7 @@ var _ = It("does not create a BMI from a foreign InfraEnv", func() {
 var _ = It("avoids status writes for a stable Ready order", func() {
 	ctx := context.Background()
 	r, _, co := r07Harness(workerPhaseReady)
-	r07CreateInfraEnv(r, r07InfraEnv(r, co, "infra-uid", "http://ignition.test"))
+	createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "infra-uid", "http://ignition.test"))
 	co.Annotations[infraEnvUIDAnnotation] = "infra-uid"
 	Expect(r.Update(ctx, co)).To(Succeed())
 	co.SetStatusCondition(v1alpha1.ConditionInfraEnvReady, metav1.ConditionTrue, "ready", reasonInfraEnvReady)
@@ -918,7 +1202,7 @@ var _ = It("avoids status writes for a stable Ready order", func() {
 			Fail(fmt.Sprintf("settling invocation: %v", err))
 		}
 	}
-	counter := &r07CountingStatusClient{Client: r.Client}
+	counter := &statusPatchCountingClient{Client: r.Client}
 	r.Client = counter
 	for i := range 2 {
 		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(co)}); err != nil {
@@ -942,7 +1226,7 @@ var _ = It("keeps the old InfraEnv UID when stale-ignition persistence fails", f
 	Expect(r.Status().Update(ctx, co)).To(Succeed())
 	// The replacement models the object the reconciler itself recreates: same
 	// deterministic name, owned by this order, new UID.
-	r07CreateInfraEnv(r, r07InfraEnv(r, co, "new", "http://ignition.test"))
+	createWorkerInfraEnv(r, workerInfraEnvFixture(r, co, "new", "http://ignition.test"))
 	fc.listed = []*privatev1.BareMetalInstance{ownedBMIFixture(co, "recorded-bmi", "recorded-id")}
 	fc.bmis = fc.listed
 	r.ignition = workerIgnition{}

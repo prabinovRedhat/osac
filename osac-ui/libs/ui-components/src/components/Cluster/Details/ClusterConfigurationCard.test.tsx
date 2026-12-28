@@ -1,81 +1,469 @@
-import React, { type ReactNode, createElement } from 'react';
-import { create } from '@bufbuild/protobuf';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { clone, create } from '@bufbuild/protobuf';
+import { TimestampSchema } from '@bufbuild/protobuf/wkt';
+import { Code, ConnectError, createRouterTransport } from '@connectrpc/connect';
+import { screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 
 import {
-  type Cluster,
+  ClusterConditionSchema,
+  ClusterConditionType,
+  ClusterNodeSetSchema,
+  ClusterNodeSetStatusSchema,
   ClusterSchema,
+  ClusterState,
+  ClusterUpgradeHistoryEntrySchema,
+  ClusterUpgradeState,
+  ClusterVersionReferenceSchema,
   ClusterVersionSchema,
   ClusterVersionState,
+  ClusterVersions,
+  ConditionStatus,
 } from '@osac/types';
 
 import { ClusterConfigurationCard } from './ClusterConfigurationCard';
-import { ApiProvider } from '../../../api/api-context';
-import { createMockConnectTransport } from '../../../test-utils/createMockConnectTransport';
+import { useGetResource } from '../../../api/use-resource';
+import { renderWithProviders } from '../../../test-utils/TestProviders';
 
-const obsoleteVersion = create(ClusterVersionSchema, {
-  id: 'v4.15',
-  metadata: { name: 'v4.15' },
-  spec: { version: '4.15.0', state: ClusterVersionState.OBSOLETE, enabled: true },
+const currentVersion = create(ClusterVersionSchema, {
+  id: 'version-4-17',
+  metadata: { name: 'ocp-4-17', tenant: 'shared', project: 'project-a' },
+  spec: { version: '4.17.0', state: ClusterVersionState.ACTIVE, enabled: true },
+});
+const targetVersion = create(ClusterVersionSchema, {
+  id: 'version-4-18',
+  metadata: { name: 'ocp-4-18', tenant: 'shared', project: 'project-a' },
+  spec: { version: '4.18.0', state: ClusterVersionState.ACTIVE, enabled: true },
+});
+const cluster = create(ClusterSchema, {
+  id: 'cl-1',
+  metadata: { creator: 'alice', tenant: 'tenant-a', project: 'project-a' },
+  spec: {
+    catalogItem: { id: 'catalog-1', name: 'Standard' },
+    version: { id: currentVersion.id, name: 'ocp-4-17', project: 'project-a' },
+  },
+  status: {
+    state: ClusterState.READY,
+    observedVersion: '4.17.0',
+    conditions: [{ type: ClusterConditionType.UPGRADE_ADMISSIBLE, status: ConditionStatus.TRUE }],
+  },
 });
 
-const renderCard = (cluster: Cluster) => {
-  const transport = createMockConnectTransport({ clusterVersions: [obsoleteVersion] });
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  const wrapper = ({ children }: { children: ReactNode }) =>
-    createElement(
-      ApiProvider,
-      { transport } as React.ComponentProps<typeof ApiProvider>,
-      createElement(QueryClientProvider, { client: queryClient }, children),
-    );
-  return render(<ClusterConfigurationCard cluster={cluster} />, { wrapper });
+const RefreshVersion = () => {
+  const { refetch } = useGetResource(ClusterVersions, { id: currentVersion.id });
+  return <button onClick={() => void refetch()}>Refresh version</button>;
 };
 
-describe('ClusterConfigurationCard version join', () => {
-  it('shows a skeleton while loading, then the resolved version and lifecycle label', async () => {
-    const { container } = renderCard(
-      create(ClusterSchema, { id: 'cl-1', spec: { version: { id: 'v4.15', name: 'v4.15' } } }),
-    );
-
-    expect(container.querySelector('.pf-v6-c-skeleton')).not.toBeNull();
-
-    // Get resolves regardless of lifecycle state (obsolete included).
-    expect(await screen.findByText('4.15.0')).toBeInTheDocument();
-    expect(screen.getByText('Obsolete')).toBeInTheDocument();
+describe('ClusterConfigurationCard', () => {
+  it('separates the card header and each subsection title from its content', () => {
+    const { container } = renderWithProviders(<ClusterConfigurationCard cluster={cluster} />);
+    const header = container.querySelector('.pf-v6-c-card__header');
+    expect(header?.nextElementSibling?.tagName).toBe('HR');
+    expect(container.querySelectorAll('hr')).toHaveLength(3);
+    const body = container.querySelector('.pf-v6-c-card__body');
+    expect(body?.querySelectorAll('hr')).toHaveLength(2);
+    const version = screen.getByLabelText('Cluster version', { selector: 'dl' });
+    expect(version).toHaveClass('pf-v6-c-description-list', 'pf-m-compact');
+    expect(within(version).getByRole('term')).toHaveTextContent('Current');
+    expect(
+      version.querySelector('[class*="pf-v6-u-font"], [class*="text-color"], strong, small'),
+    ).toBeNull();
+    for (const name of ['Node sets', 'Settings']) {
+      const heading = screen.getByRole('heading', { name });
+      expect(body).toContainElement(heading);
+      expect(heading.nextElementSibling?.tagName).toBe('HR');
+    }
+  });
+  it('opens meaningful empty cluster history', async () => {
+    const { user } = renderWithProviders(<ClusterConfigurationCard cluster={cluster} />);
+    const historyAction = screen.getByRole('button', { name: 'Upgrade history' });
+    expect(
+      screen.getByRole('heading', { name: 'Cluster version' }).closest('.pf-v6-c-card__header'),
+    ).toContainElement(historyAction);
+    expect(historyAction.closest('.pf-v6-c-card__actions')).not.toBeNull();
+    expect(screen.getByText('Current').closest('dt')).not.toContainElement(historyAction);
+    expect(screen.queryByText('Current version')).not.toBeInTheDocument();
+    await user.click(historyAction);
+    const dialog = screen.getByRole('dialog', { name: 'Upgrade history' });
+    expect(within(dialog).getByText('No cluster upgrades have been recorded.')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('grid')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(historyAction).toHaveFocus();
   });
 
-  it('falls back to the raw reference name with no label when unresolved', async () => {
-    renderCard(
-      create(ClusterSchema, {
-        id: 'cl-2',
-        spec: { version: { id: 'gone', name: '4.99.0-missing' } },
-      }),
+  it('keeps the loading explanation but no action until a real target is available', async () => {
+    let resolveCatalog: (value: {
+      items: (typeof currentVersion)[];
+      size: number;
+      total: number;
+    }) => void = () => {};
+    const catalog = new Promise<{ items: (typeof currentVersion)[]; size: number; total: number }>(
+      (resolve) => {
+        resolveCatalog = resolve;
+      },
     );
-
-    expect(await screen.findByText('4.99.0-missing')).toBeInTheDocument();
-    const versionGroup = screen
-      .getByText('4.99.0-missing')
-      .closest('.pf-v6-c-description-list__group');
-    expect(versionGroup?.querySelector('.pf-v6-c-label')).toBeNull();
+    const transport = createRouterTransport((router) => {
+      router.service(ClusterVersions, {
+        get: () => ({ object: currentVersion }),
+        list: () => catalog,
+      });
+    });
+    renderWithProviders(<ClusterConfigurationCard cluster={cluster} />, { transport });
+    expect(screen.getByText('Checking upgrade options')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upgrade cluster' })).not.toBeInTheDocument();
+    resolveCatalog({ items: [currentVersion, targetVersion], size: 2, total: 2 });
+    expect(await screen.findByRole('button', { name: 'Upgrade cluster' })).toBeEnabled();
+    expect(screen.queryByText('Checking upgrade options')).not.toBeInTheDocument();
   });
 
-  it('falls back to the raw reference name with no label when the version id is empty (legacy cluster)', async () => {
-    renderCard(
-      create(ClusterSchema, {
-        id: 'cl-3',
-        spec: { version: { id: '', name: '4.14.0-legacy' } },
+  it('blocks confirmation when the only catalog versions match the configured version', async () => {
+    const sameVersion = clone(ClusterVersionSchema, currentVersion);
+    sameVersion.id = 'same-version-different-id';
+    renderWithProviders(<ClusterConfigurationCard cluster={cluster} />, {
+      apiFixtures: { clusterVersions: [currentVersion, sameVersion] },
+    });
+    expect(await screen.findByText('No eligible upgrade target is available.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+  });
+
+  it('shows configuration and an inline available upgrade beside the observed version', async () => {
+    renderWithProviders(<ClusterConfigurationCard cluster={cluster} />, {
+      apiFixtures: { clusterVersions: [currentVersion, targetVersion] },
+    });
+
+    expect(screen.getByRole('heading', { name: 'Cluster version' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 3, name: 'Node sets' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 3, name: 'Settings' })).toBeInTheDocument();
+    expect(screen.getByText('Current')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toBeEnabled(),
+    );
+    const availability = screen.getByText('Upgrade available');
+    const versionRow = screen.getByText('4.17.0').closest('dd');
+    expect(versionRow).toContainElement(availability);
+    expect(availability.closest('.pf-v6-c-label')).toHaveClass('pf-m-orange');
+    expect(screen.queryByText('Desired version')).not.toBeInTheDocument();
+
+    const upgradeButton = screen.getByRole('button', { name: 'Upgrade cluster' });
+    expect(upgradeButton).toHaveClass('pf-m-link', 'pf-m-inline');
+    expect(versionRow).toContainElement(upgradeButton);
+    expect(upgradeButton.querySelector('.pf-v6-c-button__icon')).toBeNull();
+  });
+
+  it.each([
+    {
+      name: 'false with a message',
+      status: ConditionStatus.FALSE,
+      message: 'Waiting for worker readiness.',
+      reason: 'AwaitingReadiness',
+      description: 'Waiting for worker readiness.',
+    },
+    {
+      name: 'false with a reason',
+      status: ConditionStatus.FALSE,
+      message: '',
+      reason: 'AwaitingReadiness',
+      description: 'AwaitingReadiness',
+    },
+    {
+      name: 'unknown',
+      status: ConditionStatus.UNSPECIFIED,
+      message: 'Stale message',
+      reason: '',
+      description: 'Upgrade eligibility is unavailable.',
+    },
+    {
+      name: 'missing',
+      status: undefined,
+      message: '',
+      reason: '',
+      description: 'Upgrade eligibility is unavailable.',
+    },
+  ])(
+    'keeps the action disabled when admission is $name',
+    async ({ status, message, reason, description }) => {
+      const blocked = clone(ClusterSchema, cluster);
+      if (!blocked.status) {
+        throw new Error('The cluster fixture needs status');
+      }
+      blocked.status.conditions =
+        status === undefined
+          ? []
+          : [
+              create(ClusterConditionSchema, {
+                type: ClusterConditionType.UPGRADE_ADMISSIBLE,
+                status,
+                message,
+                reason,
+              }),
+            ];
+      const { user } = renderWithProviders(<ClusterConfigurationCard cluster={blocked} />, {
+        apiFixtures: { clusterVersions: [currentVersion, targetVersion] },
+      });
+
+      const upgrade = screen.getByRole('button', { name: 'Upgrade cluster' });
+      expect(upgrade).toHaveAttribute('aria-disabled', 'true');
+      expect(upgrade).toHaveAccessibleDescription(description);
+      await user.click(upgrade);
+      expect(screen.queryByRole('dialog', { name: 'Upgrade cluster' })).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([ClusterUpgradeState.PENDING, ClusterUpgradeState.PROGRESSING])(
+    'shows an ongoing upgrade from observed to target in state %s',
+    (state) => {
+      const upgrading = clone(ClusterSchema, cluster);
+      if (!upgrading.status) {
+        throw new Error('The cluster fixture needs status');
+      }
+      upgrading.status.conditions[0].status = ConditionStatus.FALSE;
+      upgrading.status.upgradeHistory = [
+        create(ClusterUpgradeHistoryEntrySchema, {
+          sourceVersion: '4.17.0',
+          targetVersion: '4.18.0',
+          state,
+          message: 'Updating the control plane',
+        }),
+      ];
+      renderWithProviders(<ClusterConfigurationCard cluster={upgrading} />);
+
+      const label = screen.getByText(
+        state === ClusterUpgradeState.PENDING ? 'Upgrade pending' : 'Upgrade in progress',
+      );
+      expect(screen.getByText('4.17.0 → 4.18.0').closest('dd')).toContainElement(label);
+      expect(label.closest('.pf-v6-c-label')).toHaveClass('pf-m-blue');
+      expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(screen.getByText('Updating the control plane')).toBeInTheDocument();
+    },
+  );
+
+  it('uses only the latest upgrade history entry', () => {
+    const upgraded = clone(ClusterSchema, cluster);
+    if (!upgraded.status) {
+      throw new Error('The cluster fixture needs status');
+    }
+    upgraded.status.upgradeHistory = [
+      create(ClusterUpgradeHistoryEntrySchema, {
+        targetVersion: '4.18.0',
+        state: ClusterUpgradeState.SUCCEEDED,
       }),
+      create(ClusterUpgradeHistoryEntrySchema, {
+        targetVersion: '4.16.0',
+        state: ClusterUpgradeState.PROGRESSING,
+        message: 'An older upgrade is still running',
+      }),
+    ];
+    upgraded.status.observedVersion = '4.18.0';
+    if (!upgraded.spec) {
+      throw new Error('The cluster fixture needs spec');
+    }
+    upgraded.spec.version = create(ClusterVersionReferenceSchema, {
+      id: targetVersion.id,
+      name: 'ocp-4-18',
+      project: 'project-a',
+    });
+    renderWithProviders(<ClusterConfigurationCard cluster={upgraded} />, {
+      apiFixtures: { clusterVersions: [currentVersion, targetVersion] },
+    });
+
+    expect(screen.getByText('4.18.0')).toBeInTheDocument();
+    expect(screen.queryByText('Upgrade succeeded')).not.toBeInTheDocument();
+    expect(screen.queryByText('An older upgrade is still running')).not.toBeInTheDocument();
+    expect(screen.queryByText(/→/)).not.toBeInTheDocument();
+  });
+
+  it('shows a concise timeout description without offering another upgrade', async () => {
+    const timedOut = clone(ClusterSchema, cluster);
+    if (!timedOut.status) {
+      throw new Error('The cluster fixture needs status');
+    }
+    timedOut.status.conditions[0].status = ConditionStatus.FALSE;
+    timedOut.status.upgradeHistory = [
+      create(ClusterUpgradeHistoryEntrySchema, {
+        targetVersion: '4.18.0',
+        state: ClusterUpgradeState.TIMED_OUT,
+        message: 'Control plane upgrade timed out',
+      }),
+    ];
+    const { user } = renderWithProviders(<ClusterConfigurationCard cluster={timedOut} />);
+
+    const label = screen.getByText('Upgrade timed out');
+    expect(label.closest('.pf-v6-c-label')).toHaveClass('pf-m-compact');
+    expect(label.closest('.pf-v6-c-label')).toHaveClass('pf-m-warning');
+    expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByText('HyperShift may still complete the upgrade.')).toBeInTheDocument();
+    expect(screen.queryByText('Control plane upgrade timed out')).not.toBeInTheDocument();
+    expect(screen.getByText('4.17.0 → 4.18.0')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Upgrade history' }));
+    expect(
+      within(screen.getByRole('dialog', { name: 'Upgrade history' })).getByText(
+        'Control plane upgrade timed out',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows whole-cluster upgrade history with current state, times, and messages', async () => {
+    const upgrading = clone(ClusterSchema, cluster);
+    if (!upgrading.status) {
+      throw new Error('The cluster fixture needs status');
+    }
+    upgrading.status.upgradeHistory = [
+      create(ClusterUpgradeHistoryEntrySchema, {
+        state: ClusterUpgradeState.PROGRESSING,
+        sourceVersion: '4.17.0',
+        targetVersion: '4.18.0',
+        acceptedTime: create(TimestampSchema, { seconds: 1_700_000_000n }),
+        message: 'Updating the control plane',
+      }),
+      create(ClusterUpgradeHistoryEntrySchema, {
+        state: ClusterUpgradeState.SUCCEEDED,
+        sourceVersion: '4.16.0',
+        targetVersion: '4.17.0',
+        acceptedTime: create(TimestampSchema, { seconds: 1_600_000_000n }),
+        stateTransitionTime: create(TimestampSchema, { seconds: 1_600_001_000n }),
+      }),
+    ];
+    const { user } = renderWithProviders(<ClusterConfigurationCard cluster={upgrading} />);
+
+    const historyButton = screen.getByRole('button', { name: 'Upgrade history' });
+    expect(
+      screen.getByRole('heading', { name: 'Cluster version' }).closest('.pf-v6-c-card__header'),
+    ).toContainElement(historyButton);
+    expect(screen.getByText('Current').closest('dt')).not.toContainElement(historyButton);
+    expect(screen.getByText('4.17.0 → 4.18.0').closest('dd')).not.toContainElement(historyButton);
+    await user.click(historyButton);
+    const history = screen.getByRole('dialog', { name: 'Upgrade history' });
+    expect(within(history).getAllByRole('row')).toHaveLength(3);
+    expect(within(history).getByText('4.17.0 → 4.18.0')).toBeInTheDocument();
+    expect(within(history).getByText('4.16.0 → 4.17.0')).toBeInTheDocument();
+    const succeededStatus = within(history).getByText('Succeeded');
+    expect(succeededStatus).toBeInTheDocument();
+    expect(succeededStatus.closest('.pf-v6-c-label')).toBeNull();
+    expect(succeededStatus.querySelector('.pf-v6-c-icon')).toBeInTheDocument();
+    expect(within(history).getByText('Updating the control plane')).toBeInTheDocument();
+    expect(within(history).getAllByRole('time')).toHaveLength(3);
+    await user.click(within(history).getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog', { name: 'Upgrade history' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the history link visible when cluster actions are hidden', () => {
+    const failed = clone(ClusterSchema, cluster);
+    if (!failed.status) {
+      throw new Error('The cluster fixture needs status');
+    }
+    failed.status.state = ClusterState.FAILED;
+    failed.status.upgradeHistory = [
+      create(ClusterUpgradeHistoryEntrySchema, {
+        state: ClusterUpgradeState.TIMED_OUT,
+      }),
+    ];
+    renderWithProviders(<ClusterConfigurationCard cluster={failed} />);
+
+    expect(
+      screen.getByRole('heading', { name: 'Cluster version' }).closest('.pf-v6-c-card__header'),
+    ).toContainElement(screen.getByRole('button', { name: 'Upgrade history' }));
+    expect(screen.getByText('Upgrade timed out')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upgrade cluster' })).not.toBeInTheDocument();
+  });
+
+  it('uses the observed worker count for the downtime warning', async () => {
+    const observedSingleWorker = clone(ClusterSchema, cluster);
+    if (!observedSingleWorker.spec || !observedSingleWorker.status) {
+      throw new Error('The cluster fixture needs spec and status');
+    }
+    observedSingleWorker.spec.nodeSets.workers = create(ClusterNodeSetSchema, { size: 2 });
+    observedSingleWorker.status.nodeSets.workers = create(ClusterNodeSetStatusSchema, {
+      size: 1,
+      observedVersion: '4.17.0',
+    });
+    const { user } = renderWithProviders(
+      <ClusterConfigurationCard cluster={observedSingleWorker} />,
+      { apiFixtures: { clusterVersions: [currentVersion, targetVersion] } },
     );
 
-    // Empty id disables the Get query; no skeleton, straight to the raw name.
-    expect(await screen.findByText('4.14.0-legacy')).toBeInTheDocument();
-    const versionGroup = screen
-      .getByText('4.14.0-legacy')
-      .closest('.pf-v6-c-description-list__group');
-    expect(versionGroup?.querySelector('.pf-v6-c-label')).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toBeEnabled(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Upgrade cluster' }));
+    const dialog = screen.getByRole('dialog', { name: 'Upgrade cluster' });
+    expect(
+      within(dialog).getByRole('checkbox', { name: 'I understand this may cause downtime' }),
+    ).toBeRequired();
+  });
+
+  it.each([ClusterState.FAILED, ClusterState.DELETING, ClusterState.DELETE_FAILED])(
+    'hides upgrade controls for cluster state %s',
+    (state) => {
+      const unavailable = clone(ClusterSchema, cluster);
+      if (!unavailable.status) {
+        throw new Error('The cluster fixture needs status');
+      }
+      unavailable.status.state = state;
+      renderWithProviders(<ClusterConfigurationCard cluster={unavailable} />);
+
+      expect(screen.getByText('4.17.0')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Upgrade cluster' })).not.toBeInTheDocument();
+      expect(screen.queryByText('No upgrade available')).not.toBeInTheDocument();
+    },
+  );
+
+  it('blocks an upgrade when a version refetch fails after a successful fetch', async () => {
+    let getCalls = 0;
+    const transport = createRouterTransport((router) => {
+      router.service(ClusterVersions, {
+        get: () => {
+          getCalls += 1;
+          if (getCalls > 1) {
+            throw new ConnectError('version removed', Code.NotFound);
+          }
+          return { object: currentVersion };
+        },
+        list: () => ({ items: [currentVersion, targetVersion], size: 2, total: 2 }),
+      });
+    });
+    const { user } = renderWithProviders(
+      <>
+        <ClusterConfigurationCard cluster={cluster} />
+        <RefreshVersion />
+      </>,
+      { transport },
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toBeEnabled(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Refresh version' }));
+    expect(await screen.findByText('Could not load upgrade options.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toHaveAccessibleDescription(
+      'Could not load upgrade options.',
+    );
+  });
+
+  it('closes an open upgrade dialog when the cluster identity changes', async () => {
+    const { user, rerender } = renderWithProviders(<ClusterConfigurationCard cluster={cluster} />, {
+      apiFixtures: { clusterVersions: [currentVersion, targetVersion] },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Upgrade cluster' })).toBeEnabled(),
+    );
+    await user.click(screen.getByRole('button', { name: 'Upgrade cluster' }));
+    expect(screen.getByRole('dialog', { name: 'Upgrade cluster' })).toBeInTheDocument();
+
+    const anotherCluster = clone(ClusterSchema, cluster);
+    anotherCluster.id = 'cl-2';
+    rerender(<ClusterConfigurationCard cluster={anotherCluster} />);
+
+    expect(screen.queryByRole('dialog', { name: 'Upgrade cluster' })).not.toBeInTheDocument();
   });
 });

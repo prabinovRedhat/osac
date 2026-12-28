@@ -50,6 +50,12 @@ Every object is named from an API ID and carries
 - **Namespace.** Created with `k8s.ovn.org/primary-user-defined-network: ""`
   (OVN-Kubernetes needs it at creation). `apply_network_attachment` returns
   it as `vm_attachment.namespace`.
+  The secondary-role manager (`openperouter_evpn`) labels the same namespace
+  (`subnet.osac.openshift.io/<Subnet ID>`) and puts its MultiNetworkPolicies
+  in it. A rerun of `create_virtual_network` therefore restores only this
+  role's own labels and annotations, with a merge patch, and every task
+  changes and deletes only objects with this role's owner labels. Deleting the
+  namespace deletes everything in it; OSAC does that after the last VM is gone.
 - **Baseline deny.** Selects every pod with `policyTypes: [Ingress, Egress]`
   and allows only the DHCP exchange (egress UDP 67, ingress UDP 68).
   OVN-Kubernetes always allows ARP/ND past NetworkPolicy, but not DHCP.
@@ -73,8 +79,9 @@ Every object is named from an API ID and carries
     symmetric IRB) and uses network + 2 as its management-port address; both
     are excluded from VM allocation. The fabric need not serve the VM
     gateway; the Netris V-Net is also configured to serve it;
-  - has `reservedSubnets` = the Subnet minus `ipam.overlay_ipv4_cidrs`, as the fewest CIDRs, so VMs get addresses only from the overlay
-    range (at most 25 entries; more fails as final);
+  - serves VM DHCP from `overlay_ipv4_cidrs`. `reservedSubnets` is every part
+    of the Subnet outside those ranges and the infrastructure addresses, as
+    the fewest CIDRs (at most 25 entries; more fails as final);
   - carries the label `evpn: "true"` (selected by the installer's
     RouteAdvertisements `osac-evpn`) and `evpn.vtep: tenant-vtep`,
     `macVRF {vni: l2_vni, routeTarget: "0:<l2_vni>"}`,
@@ -98,7 +105,7 @@ Every object is named from an API ID and carries
 
 | Task | Does | Result |
 |---|---|---|
-| `create_virtual_network` | Create or verify the namespace; create or restore the baseline deny. | none |
+| `create_virtual_network` | Create the namespace, or verify it and restore its own labels and annotations; create or restore the baseline deny. | none |
 | `delete_virtual_network` | Delete the namespace if it has this VirtualNetwork's owner labels; wait until gone. | none |
 | `create_subnet` | No CUDN: check the VTEP, claim it, wait until ready. Owned by this Subnet: check it matches, restore metadata and selector, wait until ready. Owned by another Subnet: no change. Being deleted: retry. | `compute_instance_supported`, `compute_instance_unsupported_reason` |
 | `delete_subnet` | Owner: delete the CUDN, wait until gone. Otherwise nothing. Never deletes the namespace. | none |
@@ -111,6 +118,9 @@ Every create is idempotent and makes the hub match its input; every delete
 finds objects by API ID, removes only what carries its owner labels, uses a
 `uid` precondition, waits until the object is gone, and succeeds when it is
 already absent.
+
+Every task accepts the contract's `vm_services` (always `{dhcp: kubernetes,
+default_route: true}` for this manager) and ignores it.
 
 ## Errors
 
@@ -147,10 +157,13 @@ service account on the hub cluster.
 
 ## Known gaps
 
-- **DNS.** A VM on a primary Layer2 UDN gets the ClusterIP of the cluster-wide
-  DNS Service (`dns-service-namespace` / `dns-service-name` of ovnkube) as its
-  DHCP `dns_server`. The CUDN has no DNS field and OSAC configures no
-  per-resource DNS.
+- **DNS.** OVN-Kubernetes's DHCP response gives a VM the ClusterIP of the
+  cluster-wide DNS Service (`dns-service-namespace` / `dns-service-name` of
+  ovnkube). Netris enables DHCP over `physical_ipv4_cidrs` when the Fabric
+  Manager creates the Subnet's V-Net and that range is non-empty, and repairs
+  it on rerun; a physical attachment also enables it. Netris cannot filter
+  offers by MAC, so a physical-range offer can reach VMs; whether a VM accepts
+  it remains an open lab check.
 - **ICMP.** `icmp` rules fail `create_security_group` as final; `all` for the
   CIDR allows ICMP with everything else.
 - **Claim during the owner's delete.** A Subnet created while the owner Subnet
@@ -159,7 +172,13 @@ service account on the hub cluster.
   the OSAC Subnet CR (contract Edge case "Kubernetes Manager hub network").
 - **Rogue DHCP replies.** The baseline accepts UDP 68 from any source in the
   VirtualNetwork, so a VM could answer another VM's DHCP within the same
-  VirtualNetwork.
+  VirtualNetwork. Netris DHCP also serves any MAC on the EVPN segment. Its
+  physical range is outside OVN's overlay pool, but which DHCP offer a VM
+  accepts remains a data-plane lab check.
+- **Owned CUDN drift.** `create_subnet` fails when the owned CUDN's network or
+  address layout differs from the Subnet input. It does not mutate a network
+  that workloads may be using; reconcile the Subnet and CUDN through the
+  dependency-ordered delete and recreate flow.
 - **Node reachability.** With a SecurityGroup that allows all egress, a VM can
   ping the node that hosts it. Node services stay out of reach: see
   [networking decisions](../../../../../../../docs/agent-context/networking-decisions.md).

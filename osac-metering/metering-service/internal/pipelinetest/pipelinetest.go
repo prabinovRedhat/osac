@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,13 +87,13 @@ func NewPipelineWithRevisions(
 	if err != nil {
 		t.Fatalf("creating calculator: %v", err)
 	}
-	foldLoop, err := fold.New(store, testenv.NewConsumer(t), logr.Discard())
+	foldLoop, err := fold.New(store, testenv.NewConsumer(t), logr.Discard(), "")
 	if err != nil {
 		t.Fatalf("creating fold: %v", err)
 	}
 	roundLoop, err := round.New(
 		store, calculator, testenv.NewClient(t), testenv.NewConsumer(t), logr.Discard(),
-		&sync.RWMutex{},
+		&sync.RWMutex{}, "",
 	)
 	if err != nil {
 		t.Fatalf("creating round: %v", err)
@@ -211,9 +212,9 @@ func BeatLines(beats []SentBeat) []string {
 
 // Join renders lines for a failure message.
 func Join(lines []string) string {
-	out := ""
+	var out strings.Builder
 	for _, line := range lines {
-		out += line + "\n"
+		out.WriteString(line + "\n")
 	}
-	return out
+	return out.String()
 }

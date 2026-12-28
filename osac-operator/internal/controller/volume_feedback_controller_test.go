@@ -167,15 +167,89 @@ var _ = Describe("VolumeFeedbackController", func() {
 			Expect(mockServer.signals).To(BeEmpty())
 		})
 
-		It("should sync Phase=Failed to state=FAILED", func() {
+		It("should report a generic CREATING message when the VAST NFS controller is unconfigured", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
+
+			message := "The VAST NFS controller route is not configured; provisioning will retry."
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseProgressing, nil)
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:    string(v1alpha1.VolumeConditionVendorProvisioned),
+				Status:  metav1.ConditionFalse,
+				Reason:  vastNFSReasonVendorControllerNotConfigured,
+				Message: message,
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_CREATING))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("Volume provisioning is waiting for storage."))
+		})
+
+		It("should report a generic CREATING message while waiting for VAST NFS preparation", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
+
+			message := "Waiting for valid VAST NFS tenant preparation for the selected backend."
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseProgressing, nil)
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:    string(v1alpha1.VolumeConditionVASTNFSPreparationReady),
+				Status:  metav1.ConditionFalse,
+				Reason:  "PreparationNotReady",
+				Message: message,
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_CREATING))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("Volume provisioning is waiting for storage."))
+		})
+
+		DescribeTable("should sync Phase=Failed to state=FAILED", func(protocol v1alpha1.VolumeProtocol, conditionMessage, wantMessage string) {
 			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_CREATING))
 
 			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseFailed, nil)
+			cr.Status.Provider = "vast"
+			cr.Status.Protocol = protocol
 			cr.Status.Conditions = []metav1.Condition{{
 				Type:    string(v1alpha1.VolumeConditionVendorProvisioned),
 				Status:  metav1.ConditionFalse,
 				Reason:  "ProvisioningFailed",
-				Message: "insufficient vg1 capacity",
+				Message: conditionMessage,
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal(wantMessage))
+			Expect(mockServer.updateMasks).To(HaveLen(1))
+			Expect(mockServer.updateMasks[0]).To(ContainElement("status.message"))
+			Expect(mockServer.signals).To(BeEmpty())
+		},
+			Entry("block retains existing failure feedback", v1alpha1.VolumeProtocolBlock, "Insufficient capacity.", "Insufficient capacity."),
+			Entry("NFS keeps backend details on the CR", v1alpha1.VolumeProtocolNFS, "VAST rejected the NFS volume request.", "volume provisioning failed"),
+		)
+
+		It("should fall back to the generic message when no VendorProvisioned condition exists", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_CREATING))
+
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseFailed, nil)
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:    "UnrelatedCondition",
+				Status:  metav1.ConditionFalse,
+				Reason:  "Unrelated",
+				Message: "unrelated failed condition",
 			}}
 			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
 
@@ -187,9 +261,49 @@ var _ = Describe("VolumeFeedbackController", func() {
 			Expect(mockServer.updates).To(HaveLen(1))
 			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
 			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("volume provisioning failed"))
-			Expect(mockServer.updateMasks).To(HaveLen(1))
-			Expect(mockServer.updateMasks[0]).To(ContainElement("status.message"))
-			Expect(mockServer.signals).To(BeEmpty())
+		})
+
+		It("should fall back to the generic message when the VendorProvisioned condition is not False", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_CREATING))
+
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseFailed, nil)
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:    string(v1alpha1.VolumeConditionVendorProvisioned),
+				Status:  metav1.ConditionTrue,
+				Reason:  "Provisioned",
+				Message: "Volume provisioned on vendor storage array",
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("volume provisioning failed"))
+		})
+
+		It("should fall back to the generic message when the VendorProvisioned condition message is empty", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_CREATING))
+
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseFailed, nil)
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:   string(v1alpha1.VolumeConditionVendorProvisioned),
+				Status: metav1.ConditionFalse,
+				Reason: "ProvisioningFailed",
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("volume provisioning failed"))
 		})
 
 		It("should sync Phase=Deleted to state=DELETED", func() {
@@ -321,6 +435,38 @@ var _ = Describe("VolumeFeedbackController", func() {
 			Expect(controllerutil.ContainsFinalizer(updatedCR, osacVolumeFeedbackFinalizer)).To(BeTrue())
 		})
 
+		DescribeTable("should report a generic DELETING message while retaining VAST NFS details on the CR",
+			func(conditionType v1alpha1.VolumeConditionType, reason, message string) {
+				mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
+
+				cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseDeleting,
+					[]string{osacVolumeFeedbackFinalizer, osacVolumeFinalizer})
+				cr.Status.Conditions = []metav1.Condition{{
+					Type:    string(conditionType),
+					Status:  metav1.ConditionFalse,
+					Reason:  reason,
+					Message: message,
+				}}
+				Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+				Expect(fakeK8s.Delete(ctx, cr)).To(Succeed())
+
+				_, err := reconciler.Reconcile(ctx, reconcile.Request{
+					NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+				})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(mockServer.updates).To(HaveLen(1))
+				Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_DELETING))
+				Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("Volume deletion is waiting for storage."))
+				updatedCR := &v1alpha1.Volume{}
+				Expect(fakeK8s.Get(ctx, types.NamespacedName{Name: volName, Namespace: volNamespace}, updatedCR)).To(Succeed())
+				Expect(updatedCR.Status.Conditions).To(ConsistOf(cr.Status.Conditions[0]))
+			},
+			Entry("invalid cleanup configuration", v1alpha1.VolumeConditionVendorProvisioned,
+				vastNFSReasonDeletionConfigInvalid, "VAST NFS cleanup is blocked until the backend configuration is corrected."),
+			Entry("missing preparation Secret", v1alpha1.VolumeConditionVASTNFSPreparationReady,
+				vastNFSReasonPreparationMissingDuringDelete, "Recreate the tenant/backend Secret to allow cleanup to retry."),
+		)
+
 		It("should sync Phase=Failed to state=FAILED during deletion", func() {
 			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
 
@@ -337,6 +483,31 @@ var _ = Describe("VolumeFeedbackController", func() {
 			Expect(mockServer.updates).To(HaveLen(1))
 			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
 			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal("volume provisioning failed"))
+		})
+
+		It("should copy the VendorProvisioned condition message during deletion", func() {
+			mockServer.addVolume(newRemoteVolume(volID, privatev1.VolumeState_VOLUME_STATE_AVAILABLE))
+
+			conditionMessage := "rpc error: code = ResourceExhausted desc = no enough space left on VG: free=53435432960, requested=858993459200"
+			cr := newVolumeFeedbackCR(volName, volNamespace, volID, v1alpha1.VolumePhaseFailed,
+				[]string{osacVolumeFeedbackFinalizer, osacVolumeFinalizer})
+			cr.Status.Conditions = []metav1.Condition{{
+				Type:    string(v1alpha1.VolumeConditionVendorProvisioned),
+				Status:  metav1.ConditionFalse,
+				Reason:  "ProvisioningFailed",
+				Message: conditionMessage,
+			}}
+			Expect(fakeK8s.Create(ctx, cr)).To(Succeed())
+			Expect(fakeK8s.Delete(ctx, cr)).To(Succeed())
+
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: volName, Namespace: volNamespace},
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(mockServer.updates).To(HaveLen(1))
+			Expect(mockServer.updates[0].GetStatus().GetState()).To(Equal(privatev1.VolumeState_VOLUME_STATE_FAILED))
+			Expect(mockServer.updates[0].GetStatus().GetMessage()).To(Equal(conditionMessage))
 		})
 
 		It("should report DELETING dated at the deletion timestamp for a volume deleted before any status write", func() {

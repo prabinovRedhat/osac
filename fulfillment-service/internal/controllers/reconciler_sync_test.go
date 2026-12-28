@@ -15,6 +15,8 @@ package controllers_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osac-project/osac/fulfillment-service/internal/controllers"
@@ -129,6 +132,25 @@ var _ = Describe("Reconciler", func() {
 		Entry("an event without an object payload", &privatev1.Event{}),
 	)
 
+	It("Reconciles objects beyond the first page of a full sync", func() {
+		service.pageSize = 2
+		for i := range 5 {
+			service.items = append(service.items, privatev1.Tenant_builder{Id: fmt.Sprintf("tenant-%d", i)}.Build())
+		}
+		builder.SetSync(false)
+		start()
+
+		service.events <- &privatev1.Event{}
+		ids := make([]string, 0, 5)
+		for range 5 {
+			var id string
+			Eventually(reconciled).Should(Receive(&id))
+			ids = append(ids, id)
+		}
+		Expect(ids).To(ConsistOf("tenant-0", "tenant-1", "tenant-2", "tenant-3", "tenant-4"))
+		Expect(service.listCalls.Load()).To(Equal(int32(3)))
+	})
+
 	It("Closes the watch stream when a full sync fails", func() {
 		service.failList.Store(true)
 		builder.SetSync(false)
@@ -193,6 +215,196 @@ var _ = Describe("Reconciler", func() {
 		start()
 		Consistently(service.listCalls.Load, 100*time.Millisecond).Should(BeZero())
 	})
+
+	// The object is cloned on entry so in-place changes by the function don't affect it.
+	type received struct {
+		object *privatev1.Tenant
+		at     time.Time
+	}
+
+	// recordCalls records each call; result picks the return value by call number, starting at 1.
+	recordCalls := func(result func(call int32, object *privatev1.Tenant) error) (chan received, *atomic.Int32) {
+		objects := make(chan received, 10)
+		var calls atomic.Int32
+		builder.SetSync(false).SetFunction(func(_ context.Context, object *privatev1.Tenant) error {
+			call := calls.Add(1)
+			objects <- received{object: proto.Clone(object).(*privatev1.Tenant), at: time.Now()}
+			return result(call, object)
+		})
+		return objects, &calls
+	}
+
+	pushTenantEvent := func(id string) {
+		service.events <- privatev1.Event_builder{
+			Tenant: privatev1.Tenant_builder{Id: id}.Build(),
+		}.Build()
+	}
+
+	DescribeTable("Retries conflicting reconciliations with a fresh read",
+		func(firstErr error) {
+			// Each read returns a new version, exposing a retry that reuses the queued snapshot.
+			service.get = func(req *privatev1.TenantsGetRequest) (*privatev1.TenantsGetResponse, error) {
+				return privatev1.TenantsGetResponse_builder{
+					Object: privatev1.Tenant_builder{
+						Id:       req.GetId(),
+						Metadata: privatev1.Metadata_builder{Version: service.getCalls.Load()}.Build(),
+					}.Build(),
+				}.Build(), nil
+			}
+			objects, _ := recordCalls(func(call int32, _ *privatev1.Tenant) error {
+				if call == 1 {
+					return firstErr
+				}
+				return nil
+			})
+			start()
+			pushTenantEvent("t1")
+
+			var first, second received
+			Eventually(objects, 5*time.Second).Should(Receive(&first))
+			Eventually(objects, 5*time.Second).Should(Receive(&second))
+			Expect(second.object.GetMetadata().GetVersion()).To(BeNumerically(">", first.object.GetMetadata().GetVersion()))
+			Expect(service.getCalls.Load()).To(BeNumerically(">=", 2))
+			Expect(second.at.Sub(first.at)).To(BeNumerically(">=", 900*time.Millisecond))
+		},
+		Entry("bare Aborted",
+			status.Error(codes.Aborted, "object has been modified")),
+		Entry("wrapped Aborted",
+			fmt.Errorf("update volume: %w", status.Error(codes.Aborted, "modified"))),
+		Entry("Aborted joined behind another gRPC error",
+			errors.Join(status.Error(codes.Unavailable, "hub down"), status.Error(codes.Aborted, "modified"))),
+	)
+
+	// Conflict-only failures are expected under contention and logged quietly; anything mixed is an error.
+	const (
+		conflictMessage = "Reconciliation conflicted with a concurrent update, will retry"
+		failureMessage  = "Reconciliation failed"
+	)
+	DescribeTable("Logs a failed reconciliation at the level that matches its cause",
+		func(firstErr error, wantMessage string, wantLevel slog.Level, otherMessage string) {
+			logs := &testing.LogRecorder{}
+			builder.SetLogger(slog.New(logs))
+			objects, _ := recordCalls(func(call int32, _ *privatev1.Tenant) error {
+				if call == 1 {
+					return firstErr
+				}
+				return nil
+			})
+			start()
+			pushTenantEvent("t1")
+			Eventually(objects, 5*time.Second).Should(Receive())
+
+			Eventually(func() []slog.Level { return logs.Levels(wantMessage) }, 5*time.Second).Should(
+				ConsistOf(wantLevel))
+			Expect(logs.Levels(otherMessage)).To(BeEmpty())
+		},
+		Entry("bare Aborted",
+			status.Error(codes.Aborted, "object has been modified"), conflictMessage, slog.LevelDebug, failureMessage),
+		Entry("wrapped Aborted",
+			fmt.Errorf("update volume: %w", status.Error(codes.Aborted, "modified")),
+			conflictMessage, slog.LevelDebug, failureMessage),
+		Entry("Aborted joined behind another gRPC error",
+			errors.Join(status.Error(codes.Unavailable, "hub down"), status.Error(codes.Aborted, "modified")),
+			failureMessage, slog.LevelError, conflictMessage),
+		Entry("Aborted that already carries a retry interval",
+			controllers.RequeueAfter(status.Error(codes.Aborted, "modified"), time.Second),
+			failureMessage, slog.LevelError, conflictMessage),
+		Entry("an error that is not a conflict",
+			status.Error(codes.Internal, "boom"), failureMessage, slog.LevelError, conflictMessage),
+	)
+
+	It("does not retry non-conflict errors", func() {
+		objects, calls := recordCalls(func(int32, *privatev1.Tenant) error {
+			return status.Error(codes.Internal, "boom")
+		})
+		start()
+		pushTenantEvent("t1")
+		Eventually(objects, 5*time.Second).Should(Receive())
+
+		// Longer than the conflict delay, so a misclassified retry would show.
+		Consistently(calls.Load, 2*time.Second).Should(Equal(int32(1)))
+	})
+
+	It("keeps the explicit delay of requeueable errors", func() {
+		objects, calls := recordCalls(func(call int32, _ *privatev1.Tenant) error {
+			if call == 1 {
+				return controllers.RequeueAfter(status.Error(codes.Aborted, "x"), 3*time.Second)
+			}
+			return nil
+		})
+		start()
+		pushTenantEvent("t1")
+		Eventually(objects, 5*time.Second).Should(Receive())
+
+		Consistently(calls.Load, 2*time.Second).Should(Equal(int32(1)))
+		Eventually(calls.Load, 5*time.Second).Should(Equal(int32(2)))
+	})
+
+	It("marks fallback snapshots when the fresh read fails", func() {
+		contexts := make(chan context.Context, 2)
+		service.get = func(*privatev1.TenantsGetRequest) (*privatev1.TenantsGetResponse, error) {
+			if service.getCalls.Load() == 1 {
+				return privatev1.TenantsGetResponse_builder{
+					Object: privatev1.Tenant_builder{Id: "t1"}.Build(),
+				}.Build(), nil
+			}
+			return nil, status.Error(codes.Unavailable, "refresh failed")
+		}
+		builder.SetSync(false).SetFunction(func(ctx context.Context, _ *privatev1.Tenant) error {
+			contexts <- ctx
+			return nil
+		})
+		start()
+		pushTenantEvent("t1")
+		pushTenantEvent("t1")
+
+		var first, second context.Context
+		Eventually(contexts, 5*time.Second).Should(Receive(&first))
+		Eventually(contexts, 5*time.Second).Should(Receive(&second))
+		Expect(controllers.UsingFallbackSnapshot(first)).To(BeFalse())
+		Expect(controllers.UsingFallbackSnapshot(second)).To(BeTrue())
+	})
+
+	// replaysUnmutated checks a retry replays the object as read, even after in-place changes and a failed refresh.
+	replaysUnmutated := func(firstErr error) {
+		const controller = "fulfillment-controller"
+		const hold = "test.osac.io/hold"
+		service.get = func(*privatev1.TenantsGetRequest) (*privatev1.TenantsGetResponse, error) {
+			if service.getCalls.Load() == 2 {
+				return nil, status.Error(codes.Unavailable, "refresh failed")
+			}
+			return privatev1.TenantsGetResponse_builder{
+				Object: privatev1.Tenant_builder{
+					Id:       "t1",
+					Metadata: privatev1.Metadata_builder{Finalizers: []string{controller, hold}}.Build(),
+				}.Build(),
+			}.Build(), nil
+		}
+		objects, _ := recordCalls(func(call int32, object *privatev1.Tenant) error {
+			if call == 1 {
+				// Remove the finalizer in place, as the Volume reconciler does.
+				object.GetMetadata().SetFinalizers([]string{hold})
+				return firstErr
+			}
+			return nil
+		})
+		start()
+		pushTenantEvent("t1")
+
+		var first, second received
+		Eventually(objects, 5*time.Second).Should(Receive(&first))
+		Eventually(objects, 5*time.Second).Should(Receive(&second))
+		Expect(first.object.GetMetadata().GetFinalizers()).To(ConsistOf(controller, hold))
+		Expect(second.object.GetMetadata().GetFinalizers()).To(ConsistOf(controller, hold))
+	}
+
+	It("replays an unmutated object when the fresh read fails", func() {
+		replaysUnmutated(status.Error(codes.Aborted, "modified"))
+	})
+
+	It("replays an unmutated object when the fresh read fails (requeueable)", func() {
+		replaysUnmutated(controllers.RequeueAfter(errors.New("x"), time.Second))
+	})
 })
 
 type reconcilerTestServer struct {
@@ -200,6 +412,7 @@ type reconcilerTestServer struct {
 	privatev1.UnimplementedEventsServer
 	events        chan *privatev1.Event
 	items         []*privatev1.Tenant
+	pageSize      int
 	failList      atomic.Bool
 	listCalls     atomic.Int32
 	watchCalls    atomic.Int32
@@ -208,12 +421,18 @@ type reconcilerTestServer struct {
 	get           func(*privatev1.TenantsGetRequest) (*privatev1.TenantsGetResponse, error)
 }
 
-func (s *reconcilerTestServer) List(context.Context, *privatev1.TenantsListRequest) (*privatev1.TenantsListResponse, error) {
+func (s *reconcilerTestServer) List(_ context.Context, request *privatev1.TenantsListRequest) (*privatev1.TenantsListResponse, error) {
 	s.listCalls.Add(1)
 	if s.failList.Load() {
 		return nil, status.Error(codes.Unavailable, "server is restarting")
 	}
-	return &privatev1.TenantsListResponse{Items: s.items}, nil
+	items := s.items
+	total := int32(len(items))
+	if s.pageSize > 0 {
+		offset := min(int(request.GetOffset()), len(items))
+		items = items[offset:min(offset+s.pageSize, len(items))]
+	}
+	return privatev1.TenantsListResponse_builder{Size: int32(len(items)), Total: total, Items: items}.Build(), nil
 }
 
 func (s *reconcilerTestServer) Get(_ context.Context, request *privatev1.TenantsGetRequest) (*privatev1.TenantsGetResponse, error) {

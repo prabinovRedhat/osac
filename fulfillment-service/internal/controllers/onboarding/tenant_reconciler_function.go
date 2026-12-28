@@ -29,7 +29,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clnt "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -130,8 +129,13 @@ func (r *function) run(ctx context.Context, tenant *privatev1.Tenant) error {
 			UpdateMask: updateMask,
 			Lock:       true,
 		}.Build())
-		if err == nil {
-			err = updateErr
+		// Return the write error too, so the reconciler loop can retry a conflict.
+		if updateErr != nil {
+			if err == nil {
+				err = updateErr
+			} else {
+				err = errors.Join(err, updateErr)
+			}
 		}
 	}
 	return err
@@ -189,10 +193,8 @@ func (t *task) clearFailed() {
 func (t *task) createOrUpdateOnHub(ctx context.Context, hubId string, hubEntry *controllers.HubEntry) error {
 	tenantName := t.tenant.GetMetadata().GetName()
 	object := &osacv1alpha1.Tenant{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: hubEntry.Namespace,
-			Name:      tenantName,
-		},
+		Namespace: hubEntry.Namespace,
+		Name:      tenantName,
 	}
 	result, err := controllerutil.CreateOrPatch(ctx, hubEntry.Client, object, func() error {
 		if object.Labels == nil {
@@ -221,9 +223,7 @@ func (t *task) createOrUpdateOnHub(ctx context.Context, hubId string, hubEntry *
 func (t *task) ensureNamespaceOnHub(ctx context.Context, hubId string, hubEntry *controllers.HubEntry) error {
 	tenantName := t.tenant.GetMetadata().GetName()
 	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: tenantName,
-		},
+		Name: tenantName,
 	}
 	result, err := controllerutil.CreateOrPatch(ctx, hubEntry.Client, ns, func() error {
 		if ns.Labels == nil {

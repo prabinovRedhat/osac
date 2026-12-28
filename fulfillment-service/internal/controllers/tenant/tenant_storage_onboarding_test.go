@@ -66,10 +66,8 @@ var _ = Describe("Tenant storage onboarding feedback", func() {
 	}
 	object := func(status metav1.ConditionStatus) *osacv1alpha1.Tenant {
 		return &osacv1alpha1.Tenant{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "tenant-a", Namespace: "hub-ns", Generation: 8,
-				Labels: map[string]string{labels.TenantID: "api-id"},
-			},
+			Name: "tenant-a", Namespace: "hub-ns", Generation: 8,
+			Labels: map[string]string{labels.TenantID: "api-id"},
 			Status: osacv1alpha1.TenantStatus{
 				Phase: osacv1alpha1.TenantPhaseReady,
 				Conditions: []metav1.Condition{{
@@ -133,11 +131,38 @@ var _ = Describe("Tenant storage onboarding feedback", func() {
 		return c
 	}
 
-	It("defines a private storage condition without exposing public Tenant status", func() {
+	It("defines a private storage condition and exposes only onboarding publicly", func() {
 		value := conditionType.Descriptor().Values().ByNumber(protoreflect.EnumNumber(conditionType))
 		Expect(value).NotTo(BeNil())
 		Expect(string(value.Name())).To(Equal("TENANT_CONDITION_TYPE_STORAGE_READY"))
-		Expect((&publicv1.Tenant{}).ProtoReflect().Descriptor().Fields().ByName("status")).To(BeNil())
+
+		breakGlass := privatev1.TenantConditionType_TENANT_CONDITION_TYPE_BREAK_GLASS_CREDENTIALS_READY
+		value = breakGlass.Descriptor().Values().ByNumber(protoreflect.EnumNumber(breakGlass))
+		Expect(value).NotTo(BeNil())
+		Expect(string(value.Name())).To(Equal("TENANT_CONDITION_TYPE_BREAK_GLASS_CREDENTIALS_READY"))
+		Expect(protoreflect.EnumNumber(breakGlass)).To(Equal(protoreflect.EnumNumber(5)))
+
+		statusField := (&publicv1.Tenant{}).ProtoReflect().Descriptor().Fields().ByName("status")
+		Expect(statusField).NotTo(BeNil())
+		statusFields := statusField.Message().Fields()
+		Expect(statusFields.Len()).To(Equal(1))
+		Expect(string(statusFields.Get(0).Name())).To(Equal("onboarded"))
+		Expect(statusFields.Get(0).Number()).To(Equal(protoreflect.FieldNumber(1)))
+
+		privateStatus := (&privatev1.Tenant{}).ProtoReflect().Descriptor().
+			Fields().ByName("status").Message()
+		Expect(privateStatus.Fields().ByName("onboarded").Number()).
+			To(Equal(protoreflect.FieldNumber(1)))
+		Expect(privateStatus.Fields().ByName("state").Number()).
+			To(Equal(protoreflect.FieldNumber(2)))
+		Expect(privateStatus.Fields().ByName("message").Number()).
+			To(Equal(protoreflect.FieldNumber(3)))
+		Expect(privateStatus.Fields().ByName("idp_tenant_name").Number()).
+			To(Equal(protoreflect.FieldNumber(4)))
+		Expect(privateStatus.Fields().ByName("break_glass_user_id").Number()).
+			To(Equal(protoreflect.FieldNumber(5)))
+		Expect(privateStatus.Fields().ByName("conditions").Number()).
+			To(Equal(protoreflect.FieldNumber(6)))
 	})
 	DescribeTable("copies the operator condition exactly", func(status metav1.ConditionStatus, want privatev1.ConditionStatus) {
 		observe(clientWith(object(status)))
@@ -263,6 +288,75 @@ var _ = Describe("Tenant storage onboarding feedback", func() {
 		observe(clientWith(cr))
 		Expect(check(complete).GetLastTransitionTime()).To(BeNil())
 	})
+	It("persists the onboarding aggregate from controller conditions", func() {
+		tenant.GetStatus().SetOnboarded(false)
+		tenant.GetStatus().SetConditions(append(tenant.GetStatus().GetConditions(),
+			privatev1.TenantCondition_builder{
+				Type:   privatev1.TenantConditionType_TENANT_CONDITION_TYPE_BREAK_GLASS_CREDENTIALS_READY,
+				Status: complete,
+			}.Build(),
+		))
+		observe(clientWith(object(metav1.ConditionTrue)))
+
+		check(complete)
+
+		Expect(tenants.updates[0].GetObject().GetStatus().GetOnboarded()).To(BeTrue())
+		Expect(tenants.updates[0].GetUpdateMask().GetPaths()).To(ContainElement("status.onboarded"))
+	})
+
+	It("persists a false aggregate when required evidence is missing", func() {
+		tenant.GetStatus().SetOnboarded(true)
+		observe(clientWith(object(metav1.ConditionTrue)))
+
+		check(complete)
+
+		Expect(tenants.updates[0].GetObject().GetStatus().GetOnboarded()).To(BeFalse())
+		Expect(tenants.updates[0].GetUpdateMask().GetPaths()).To(ContainElement("status.onboarded"))
+	})
+
+	It("persists an unchanged false aggregate from a fallback snapshot", func() {
+		observe(clientWith(object(metav1.ConditionFalse)))
+		check(pending)
+		saved := proto.Clone(tenants.updates[0].GetObject()).(*privatev1.Tenant)
+		Expect(saved.GetStatus().GetOnboarded()).To(BeFalse())
+		tenants.updates = nil
+
+		observe(clientWith(object(metav1.ConditionFalse)))
+		Expect(reconciler.Run(controllers.ContextWithFallbackSnapshot(ctx), saved)).To(Succeed())
+
+		Expect(tenants.updates).To(HaveLen(1))
+		Expect(tenants.updates[0].GetUpdateMask().GetPaths()).To(ConsistOf("status.onboarded"))
+		Expect(tenants.updates[0].GetObject().GetStatus().GetOnboarded()).To(BeFalse())
+
+		saved = proto.Clone(tenants.updates[0].GetObject()).(*privatev1.Tenant)
+		tenants.updates = nil
+		observe(clientWith(object(metav1.ConditionFalse)))
+		Expect(reconciler.Run(ctx, saved)).To(Succeed())
+		Expect(tenants.updates).To(BeEmpty())
+	})
+
+	It("preserves the saved aggregate during deletion from a fallback snapshot", func() {
+		tenant.GetMetadata().SetDeletionTimestamp(timestamppb.Now())
+		tenant.GetMetadata().SetFinalizers([]string{finalizers.TenantOnboarding})
+		tenant.GetStatus().SetOnboarded(true)
+
+		Expect(reconciler.Run(controllers.ContextWithFallbackSnapshot(ctx), tenant)).To(Succeed())
+
+		Expect(tenants.updates).To(BeEmpty())
+		Expect(tenant.GetStatus().GetOnboarded()).To(BeTrue())
+	})
+
+	It("preserves the saved aggregate during deletion", func() {
+		tenant.GetMetadata().SetDeletionTimestamp(timestamppb.Now())
+		tenant.GetMetadata().SetFinalizers([]string{finalizers.TenantOnboarding})
+		tenant.GetStatus().SetOnboarded(true)
+
+		Expect(reconciler.Run(ctx, tenant)).To(Succeed())
+
+		Expect(tenants.updates).To(BeEmpty())
+		Expect(tenant.GetStatus().GetOnboarded()).To(BeTrue())
+	})
+
 	It("does not update an unchanged projection", func() {
 		observe(clientWith(object(metav1.ConditionTrue)))
 		check(complete)

@@ -31,7 +31,9 @@ const (
 
 	labelValueTrue = "true"
 
-	// fieldName and fieldAddress are keys of unstructured objects and job inputs.
-	fieldName    = "name"
-	fieldAddress = "address"
+	// Keys of unstructured objects and job inputs.
+	fieldMetadata  = "metadata"
+	fieldName      = "name"
+	fieldNamespace = "namespace"
+	fieldAddress   = "address"
 )

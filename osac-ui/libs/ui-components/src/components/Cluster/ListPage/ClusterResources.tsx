@@ -5,13 +5,15 @@ import {
   DescriptionListTerm,
   Flex,
   FlexItem,
+  Label,
 } from '@patternfly/react-core';
 
-import { type Cluster, type ClusterVersion } from '@osac/types';
-import { formatClusterCatalogVersionLabel } from '@osac/ui-components/components/catalog/clusterCatalogItemResourceDisplay';
+import { type Cluster, ClusterUpgradeState, type ClusterVersion } from '@osac/types';
 import { useTranslation } from '@osac/ui-components/hooks/useTranslation';
 
 import { GuestOsIcon } from '../../shared/GuestOsIcon';
+import ClusterVersionLifecycleLabel from '../ClusterVersionLifecycleLabel';
+import { getActiveClusterUpgrade } from './clusterDisplay';
 
 interface ClusterResourcesProps {
   cluster: Cluster;
@@ -20,8 +22,11 @@ interface ClusterResourcesProps {
 
 const ClusterResources = ({ cluster, clusterVersion }: ClusterResourcesProps) => {
   const { t } = useTranslation();
-
-  const versionLabel = formatClusterCatalogVersionLabel(clusterVersion, cluster.spec?.version);
+  const observedVersion = cluster.status?.observedVersion;
+  const versionLabel = observedVersion ? `OpenShift ${observedVersion}` : '—';
+  const activeUpgrade = getActiveClusterUpgrade(cluster);
+  const targetVersion = activeUpgrade?.targetVersion;
+  const upgradeTimedOut = activeUpgrade?.state === ClusterUpgradeState.TIMED_OUT;
 
   const specNodeSets = cluster.spec?.nodeSets;
   const statusNodeSets = cluster.status?.nodeSets ?? {};
@@ -52,12 +57,30 @@ const ClusterResources = ({ cluster, clusterVersion }: ClusterResourcesProps) =>
         <DescriptionListTerm>{t('Cluster version')}</DescriptionListTerm>
         <DescriptionListDescription>
           <Flex flexWrap={{ default: 'nowrap' }} gap={{ default: 'gapXs' }}>
-            {versionLabel !== '—' ? (
+            {observedVersion ? (
               <FlexItem>
                 <GuestOsIcon os="rhel" size="sm" />
               </FlexItem>
             ) : null}
-            <FlexItem>{versionLabel || '—'}</FlexItem>
+            <FlexItem>
+              {versionLabel}
+              {targetVersion && targetVersion !== observedVersion ? ` → ${targetVersion}` : null}
+            </FlexItem>
+            {activeUpgrade ? (
+              <FlexItem>
+                {upgradeTimedOut ? (
+                  <Label status="warning" isCompact>
+                    {t('Upgrade timed out')}
+                  </Label>
+                ) : (
+                  <Label color="blue">{t('Upgrade in progress')}</Label>
+                )}
+              </FlexItem>
+            ) : clusterVersion ? (
+              <FlexItem>
+                <ClusterVersionLifecycleLabel clusterVersion={clusterVersion} />
+              </FlexItem>
+            ) : null}
           </Flex>
         </DescriptionListDescription>
       </DescriptionListGroup>

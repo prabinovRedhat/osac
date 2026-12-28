@@ -53,13 +53,18 @@ func parameter(value string) *anypb.Any {
 }
 
 var _ = Describe("Catalog item views", func() {
+	It("renders explicit tenant selectors on full references", func() {
+		ref := publicv1.ClusterTemplateReference_builder{Name: "template", Tenant: "tenant-b"}.Build()
+		Expect(formatFullRef(ref)).To(Equal("template (tenant: tenant-b)"))
+	})
+
 	It("renders compute instance policies and template parameters", func() {
 		item := publicv1.ComputeInstanceCatalogItem_builder{
 			Id: "item-id", Title: "PostgreSQL | VM", Description: "Database-ready VM\nChoose a larger disk.", Published: true,
 			Metadata: publicv1.Metadata_builder{Name: "postgresql", Tenant: "shared"}.Build(),
-			Template: publicv1.ComputeInstanceTemplateReference_builder{Name: "ocp-virt-vm", Shared: true}.Build(),
+			Template: publicv1.ComputeInstanceTemplateReference_builder{Name: "ocp-virt-vm", Tenant: "shared"}.Build(),
 			Fields: publicv1.ComputeInstanceCatalogItemFields_builder{
-				DiskImage:    publicv1.DiskImageReferenceFieldPolicy_builder{Locked: publicv1.DiskImageReference_builder{Name: "postgresql", Shared: true}.Build()}.Build(),
+				DiskImage:    publicv1.DiskImageReferenceFieldPolicy_builder{Locked: publicv1.DiskImageReference_builder{Name: "postgresql", Tenant: "shared"}.Build()}.Build(),
 				InstanceType: publicv1.InstanceTypeReferenceFieldPolicy_builder{Locked: publicv1.InstanceTypeReference_builder{Id: "type-id", Project: "models"}.Build()}.Build(),
 				BootDisk: publicv1.ComputeInstanceBootDiskFieldPolicies_builder{
 					SizeGib:     publicv1.Int32FieldPolicy_builder{Editable: publicv1.EditableInt32Field_builder{DefaultValue: new(int32(80))}.Build()}.Build(),
@@ -94,12 +99,24 @@ var _ = Describe("Catalog item views", func() {
 		requireContains(output, "Full catalog item definition: osac get computeinstancecatalogitem postgresql --tenant shared -o yaml")
 	})
 
+	It("renders virtual-machine worker catalog configurations", func() {
+		nodes := map[string]*publicv1.ClusterCatalogNodeSet{
+			"workers": publicv1.ClusterCatalogNodeSet_builder{
+				Size: 3,
+				VirtualMachine: publicv1.ClusterVirtualMachineWorkers_builder{
+					InstanceType: publicv1.InstanceTypeReference_builder{Name: "vm-medium", Tenant: "shared"}.Build(),
+				}.Build(),
+			}.Build(),
+		}
+		Expect(nodeSetDetails(nodes)).To(Equal([]string{"workers: 3 nodes; virtual machine instance type: vm-medium (shared)"}))
+	})
+
 	It("renders cluster policies", func() {
 		item := publicv1.ClusterCatalogItem_builder{
 			Id: "cluster-id", Metadata: publicv1.Metadata_builder{Name: "cluster-item", Tenant: "org", Project: "platform"}.Build(),
-			Template: publicv1.ClusterTemplateReference_builder{Id: "template-id", Shared: true, Project: "infra"}.Build(),
+			Template: publicv1.ClusterTemplateReference_builder{Id: "template-id", Tenant: "shared", Project: "infra"}.Build(),
 			Fields: publicv1.ClusterCatalogItemFields_builder{
-				Version:          publicv1.ClusterVersionReferenceFieldPolicy_builder{Editable: publicv1.EditableClusterVersionReferenceField_builder{DefaultValue: publicv1.ClusterVersionReference_builder{Name: "4-20", Shared: true}.Build()}.Build()}.Build(),
+				Version:          publicv1.ClusterVersionReferenceFieldPolicy_builder{Editable: publicv1.EditableClusterVersionReferenceField_builder{DefaultValue: publicv1.ClusterVersionReference_builder{Name: "4-20", Tenant: "shared"}.Build()}.Build()}.Build(),
 				SshKey:           publicv1.FullSecretReferenceFieldPolicy_builder{Editable: publicv1.EditableFullSecretReferenceField_builder{}.Build()}.Build(),
 				PullSecretSecret: publicv1.SecretReferenceFieldPolicy_builder{Locked: publicv1.SecretLocalReference_builder{Name: "pull"}.Build()}.Build(),
 				Network: publicv1.ClusterNetworkFieldPolicies_builder{
@@ -107,11 +124,11 @@ var _ = Describe("Catalog item views", func() {
 					ServiceCidr: publicv1.StringFieldPolicy_builder{Editable: publicv1.EditableStringField_builder{DefaultValue: new("172.30.0.0/16")}.Build()}.Build(),
 				}.Build(),
 				NodeSets: publicv1.ClusterNodeSetMapPolicy_builder{Locked: publicv1.ClusterNodeSetMap_builder{Items: map[string]*publicv1.ClusterCatalogNodeSet{
-					"workers": publicv1.ClusterCatalogNodeSet_builder{Size: 3, BaremetalInstanceType: publicv1.BareMetalInstanceTypeReference_builder{Name: "compute", Shared: true}.Build()}.Build(),
+					"workers": publicv1.ClusterCatalogNodeSet_builder{Size: 3, BareMetal: publicv1.ClusterBareMetalWorkers_builder{InstanceType: publicv1.BareMetalInstanceTypeReference_builder{Name: "compute", Tenant: "shared"}.Build()}.Build()}.Build(),
 				}}.Build()}.Build(),
 				AddOnOperators: publicv1.AddOnOperatorReferenceListFieldPolicy_builder{Locked: publicv1.AddOnOperatorReferenceList_builder{Items: []*publicv1.AddOnOperatorReference{
-					publicv1.AddOnOperatorReference_builder{Name: "cert-manager", Shared: true}.Build(),
-					publicv1.AddOnOperatorReference_builder{Name: "openshift-ai", Shared: true}.Build(),
+					publicv1.AddOnOperatorReference_builder{Name: "cert-manager", Tenant: "shared"}.Build(),
+					publicv1.AddOnOperatorReference_builder{Name: "openshift-ai", Tenant: "shared"}.Build(),
 				}}.Build()}.Build(),
 				AutoExternalIpAttachment: publicv1.BoolFieldPolicy_builder{Editable: publicv1.EditableBoolField_builder{DefaultValue: new(false)}.Build()}.Build(),
 				NetworkAttachment:        publicv1.ClusterNetworkAttachmentFieldPolicy_builder{Locked: publicv1.ClusterNetworkAttachment_builder{Subnet: publicv1.SubnetLocalReference_builder{Name: "net"}.Build()}.Build()}.Build(),
@@ -130,7 +147,7 @@ var _ = Describe("Catalog item views", func() {
 			Fields: publicv1.ClusterCatalogItemFields_builder{
 				AddOnOperators: publicv1.AddOnOperatorReferenceListFieldPolicy_builder{Editable: publicv1.EditableAddOnOperatorReferenceList_builder{
 					DefaultValue: publicv1.AddOnOperatorReferenceList_builder{Items: []*publicv1.AddOnOperatorReference{
-						publicv1.AddOnOperatorReference_builder{Name: "cert-manager", Shared: true}.Build(),
+						publicv1.AddOnOperatorReference_builder{Name: "cert-manager", Tenant: "shared"}.Build(),
 					}}.Build(),
 				}.Build()}.Build(),
 			}.Build(),
@@ -157,7 +174,7 @@ var _ = Describe("Catalog item views", func() {
 			Editable: publicv1.EditableClusterNodeSetMap_builder{
 				DefaultValue: publicv1.ClusterNodeSetMap_builder{Items: map[string]*publicv1.ClusterCatalogNodeSet{
 					"workers": publicv1.ClusterCatalogNodeSet_builder{
-						Size: 3, BaremetalInstanceType: publicv1.BareMetalInstanceTypeReference_builder{Id: "type-id", Project: "infra"}.Build(),
+						Size: 3, BareMetal: publicv1.ClusterBareMetalWorkers_builder{InstanceType: publicv1.BareMetalInstanceTypeReference_builder{Id: "type-id", Project: "infra"}.Build()}.Build(),
 					}.Build(),
 					"accelerators": publicv1.ClusterCatalogNodeSet_builder{Size: 0}.Build(),
 				}}.Build(),
@@ -184,8 +201,8 @@ var _ = Describe("Catalog item views", func() {
 					publicv1.BareMetalNetworkAttachment_builder{Subnet: publicv1.SubnetLocalReference_builder{Name: "bm-subnet"}.Build(), Interface: new("eno1"), Primary: new(false)}.Build(),
 				}}.Build()}.Build(),
 				AutoExternalIpAttachment: publicv1.BoolFieldPolicy_builder{Editable: publicv1.EditableBoolField_builder{}.Build()}.Build(),
-				InstanceType:             publicv1.BareMetalInstanceTypeReferenceFieldPolicy_builder{Locked: publicv1.BareMetalInstanceTypeReference_builder{Id: "bm-type-id", Shared: true}.Build()}.Build(),
-				DiskImage:                publicv1.DiskImageReferenceFieldPolicy_builder{Editable: publicv1.EditableDiskImageReferenceField_builder{DefaultValue: publicv1.DiskImageReference_builder{Name: "rhel", Shared: true}.Build()}.Build()}.Build(),
+				InstanceType:             publicv1.BareMetalInstanceTypeReferenceFieldPolicy_builder{Locked: publicv1.BareMetalInstanceTypeReference_builder{Id: "bm-type-id", Tenant: "shared"}.Build()}.Build(),
+				DiskImage:                publicv1.DiskImageReferenceFieldPolicy_builder{Editable: publicv1.EditableDiskImageReferenceField_builder{DefaultValue: publicv1.DiskImageReference_builder{Name: "rhel", Tenant: "shared"}.Build()}.Build()}.Build(),
 			}.Build(),
 		}.Build()
 		output := printView(bareMetalView(item), false)
@@ -193,6 +210,79 @@ var _ = Describe("Catalog item views", func() {
 			"Full catalog item definition: osac get baremetalinstancecatalogitem bm -o yaml")
 		Expect(output).NotTo(ContainSubstring("--tenant shared"))
 		Expect(output).To(ContainSubstring("User data source"))
+	})
+
+	It("renders current catalog pricing with every component verbatim", func() {
+		item := publicv1.ComputeInstanceCatalogItem_builder{
+			Metadata: publicv1.Metadata_builder{Name: "priced"}.Build(),
+			Pricing: publicv1.CatalogItemPricing_builder{
+				Status:       publicv1.CatalogPricingStatus_CATALOG_PRICING_STATUS_CURRENT,
+				CurrencyCode: new("USD"),
+				Components: []*publicv1.CatalogPriceComponent{
+					publicv1.CatalogPriceComponent_builder{
+						Attribute: "instance_type", Amount: "0.00125", Unit: "second", Description: "small",
+					}.Build(),
+					publicv1.CatalogPriceComponent_builder{
+						Attribute: "accelerator", Amount: "0.0000002", Unit: "accelerator-second-with-a-long-unit",
+					}.Build(),
+				},
+				PriceMayVary: true,
+				AsOf:         timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+			}.Build(),
+		}.Build()
+		output := printView(computeView(item), false)
+		requireContains(output, "PRICING", "Status:          CURRENT", "Currency:        USD",
+			"instance_type  0.00125/second  (small)",
+			"accelerator  0.0000002/accelerator-second-with-a-long-unit",
+			"Price may vary:  Yes", "As of:           2026-01-02T03:04:05Z")
+		Expect(output).NotTo(ContainSubstring("total"))
+		for _, forbidden := range []string{
+			"external_billing_account_id", "correlation_id", "provider_account_reference",
+		} {
+			Expect(output).NotTo(ContainSubstring(forbidden))
+		}
+	})
+
+	It("marks stale catalog pricing as browsing only and without an as-of time", func() {
+		item := publicv1.ClusterCatalogItem_builder{
+			Metadata: publicv1.Metadata_builder{Name: "stale"}.Build(),
+			Pricing: publicv1.CatalogItemPricing_builder{
+				Status:       publicv1.CatalogPricingStatus_CATALOG_PRICING_STATUS_STALE,
+				CurrencyCode: new("EUR"),
+				Components: []*publicv1.CatalogPriceComponent{
+					publicv1.CatalogPriceComponent_builder{Attribute: "node_count", Amount: "0.5", Unit: "second"}.Build(),
+				},
+				AsOf: timestamppb.New(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+			}.Build(),
+		}.Build()
+		output := printView(clusterView(item), false)
+		requireContains(output, "Status:          STALE (browsing only)", "Currency:        EUR",
+			"node_count  0.5/second", "Price may vary:  No")
+		Expect(output).NotTo(ContainSubstring("As of:"))
+	})
+
+	It("renders unavailable catalog pricing without an amount", func() {
+		item := publicv1.ComputeInstanceCatalogItem_builder{
+			Metadata: publicv1.Metadata_builder{Name: "unavailable"}.Build(),
+			Pricing: publicv1.CatalogItemPricing_builder{
+				Status:       publicv1.CatalogPricingStatus_CATALOG_PRICING_STATUS_UNAVAILABLE,
+				CurrencyCode: new("USD"),
+				Components: []*publicv1.CatalogPriceComponent{
+					publicv1.CatalogPriceComponent_builder{Attribute: "instance_type", Amount: "0.00125", Unit: "second"}.Build(),
+				},
+			}.Build(),
+		}.Build()
+		output := printView(computeView(item), false)
+		requireContains(output, "Status:          UNAVAILABLE", "Currency:        USD", "price unavailable")
+		Expect(output).NotTo(ContainSubstring("0.00125"))
+		Expect(output).NotTo(ContainSubstring("Components"))
+	})
+
+	It("omits the pricing section when the item has no pricing", func() {
+		item := publicv1.ClusterCatalogItem_builder{
+			Metadata: publicv1.Metadata_builder{Name: "unpriced"}.Build(),
+		}.Build()
+		Expect(printView(clusterView(item), false)).NotTo(ContainSubstring("PRICING"))
 	})
 
 	It("sanitizes terminal controls without changing the colored layout", func() {

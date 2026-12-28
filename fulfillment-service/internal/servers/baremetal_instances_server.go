@@ -30,11 +30,12 @@ import (
 )
 
 type BareMetalInstancesServerBuilder struct {
-	logger            *slog.Logger
-	attributionLogic  auth.AttributionLogic
-	tenancyLogic      auth.TenancyLogic
-	metricsRegisterer prometheus.Registerer
-	secretStore       vault.SecretStore
+	logger             *slog.Logger
+	attributionLogic   auth.AttributionLogic
+	tenancyLogic       auth.TenancyLogic
+	metricsRegisterer  prometheus.Registerer
+	secretStore        vault.SecretStore
+	networkingSettings *NetworkingSettings
 }
 
 var _ publicv1.BareMetalInstancesServer = (*BareMetalInstancesServer)(nil)
@@ -82,6 +83,13 @@ func (b *BareMetalInstancesServerBuilder) SetSecretStore(value vault.SecretStore
 	return b
 }
 
+// SetNetworkingSettings sets the networking installation settings. This is optional; the default is
+// DefaultNetworkingSettings.
+func (b *BareMetalInstancesServerBuilder) SetNetworkingSettings(value NetworkingSettings) *BareMetalInstancesServerBuilder {
+	b.networkingSettings = &value
+	return b
+}
+
 func (b *BareMetalInstancesServerBuilder) Build() (result *BareMetalInstancesServer, err error) {
 	if b.logger == nil {
 		err = errors.New("logger is mandatory")
@@ -106,10 +114,7 @@ func (b *BareMetalInstancesServerBuilder) Build() (result *BareMetalInstancesSer
 	if err != nil {
 		return
 	}
-	outMapper, err := NewGenericMapper[*privatev1.BareMetalInstance, *publicv1.BareMetalInstance]().
-		SetLogger(b.logger).
-		SetStrict(false).
-		Build()
+	outMapper, err := newPublicMapper[*privatev1.BareMetalInstance, *publicv1.BareMetalInstance](b.logger, b.tenancyLogic)
 	if err != nil {
 		return
 	}
@@ -120,6 +125,7 @@ func (b *BareMetalInstancesServerBuilder) Build() (result *BareMetalInstancesSer
 		SetTenancyLogic(b.tenancyLogic).
 		SetMetricsRegisterer(b.metricsRegisterer).
 		SetSecretStore(b.secretStore).
+		SetNetworkingSettings(resolveNetworkingSettings(b.networkingSettings)).
 		SetFilterDesc((*publicv1.BareMetalInstance)(nil).ProtoReflect().Descriptor()).
 		Build()
 	if err != nil {
@@ -137,6 +143,7 @@ func (b *BareMetalInstancesServerBuilder) Build() (result *BareMetalInstancesSer
 
 func (s *BareMetalInstancesServer) List(ctx context.Context,
 	request *publicv1.BareMetalInstancesListRequest) (response *publicv1.BareMetalInstancesListResponse, err error) {
+	ctx = withPublicAPIView(ctx)
 	privateRequest := &privatev1.BareMetalInstancesListRequest{}
 	privateRequest.SetOffset(request.GetOffset())
 	if request.HasLimit() {
@@ -150,6 +157,10 @@ func (s *BareMetalInstancesServer) List(ctx context.Context,
 	}
 
 	privateItems := privateResponse.GetItems()
+	if ctx, err = s.outMapper.prepareSecretReferenceLookups(ctx, privateItems...); err != nil {
+		s.logger.ErrorContext(ctx, "Failed to resolve Secret reference metadata for public projection", slog.Any("error", err))
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to process bare metal instances")
+	}
 	publicItems := make([]*publicv1.BareMetalInstance, len(privateItems))
 	for i, privateItem := range privateItems {
 		publicItem := &publicv1.BareMetalInstance{}
@@ -194,6 +205,7 @@ func (s *BareMetalInstancesServer) Get(ctx context.Context,
 
 func (s *BareMetalInstancesServer) Create(ctx context.Context,
 	request *publicv1.BareMetalInstancesCreateRequest) (response *publicv1.BareMetalInstancesCreateResponse, err error) {
+	ctx = withPublicAPIView(ctx)
 	publicBMI := request.GetObject()
 	if publicBMI == nil {
 		err = grpcstatus.Errorf(grpccodes.InvalidArgument, "object is mandatory")
@@ -264,6 +276,7 @@ func (s *BareMetalInstancesServer) Update(ctx context.Context,
 	var privateBMI *privatev1.BareMetalInstance
 	var preservedStatus *privatev1.BareMetalInstanceStatus
 	updateMask := request.GetUpdateMask()
+	ctx = trackPublicSecretReferenceInputs(ctx, publicBMI, updateMask)
 	if len(updateMask.GetPaths()) > 0 {
 		privateBMI = &privatev1.BareMetalInstance{}
 		privateBMI.SetId(id)
@@ -322,11 +335,21 @@ func (s *BareMetalInstancesServer) Delete(ctx context.Context,
 	privateRequest := &privatev1.BareMetalInstancesDeleteRequest{}
 	privateRequest.SetId(request.GetId())
 
-	_, err = s.delegate.Delete(ctx, privateRequest)
+	privateResponse, err := s.delegate.Delete(ctx, privateRequest)
 	if err != nil {
 		return nil, err
 	}
 
+	publicBMI := &publicv1.BareMetalInstance{}
+	err = s.outMapper.Copy(ctx, privateResponse.GetObject(), publicBMI)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "Failed to map private bare metal instance to public",
+			slog.Any("error", err))
+		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to process bare metal instance")
+	}
+
+	// Create the public response:
 	response = &publicv1.BareMetalInstancesDeleteResponse{}
+	response.SetObject(publicBMI)
 	return
 }

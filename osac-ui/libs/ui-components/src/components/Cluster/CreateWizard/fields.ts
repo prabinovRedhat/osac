@@ -1,5 +1,10 @@
-import type { ClusterCatalogItem, ClusterNodeSetMapPolicy } from '@osac/types';
+import type {
+  AddOnOperatorReference,
+  ClusterCatalogItem,
+  ClusterNodeSetMapPolicy,
+} from '@osac/types';
 
+import type { OperatorReferenceValue } from '../../AddOnOperator/operatorSelection';
 import type { ResourceSelectValue } from '../../Form/resourceSelectValue';
 import { emptyResourceSelectValue } from '../../Form/resourceSelectValue';
 import {
@@ -17,7 +22,7 @@ export interface ClusterNodeSetRow {
   rowId: string;
   name: string;
   hostType: ResourceSelectValue;
-  size: string;
+  size: number | undefined;
 }
 
 export interface ClusterWizardValues {
@@ -27,11 +32,12 @@ export interface ClusterWizardValues {
     project: string;
   };
   spec: {
-    sshPublicKey: ProvisioningFieldValue<string>;
+    sshKey: ProvisioningFieldValue<string>;
     pullSecretSecret: ProvisioningFieldValue<string>;
     /** Selected ClusterVersion metadata.name (e.g. "4-17-0"); wrapped into spec.version at payload build. */
     versionName: ProvisioningFieldValue<string>;
     nodeSetRows: ProvisioningFieldValue<ClusterNodeSetRow[]>;
+    addOnOperators: ProvisioningFieldValue<OperatorReferenceValue[]>;
     network: {
       podCidr: ProvisioningFieldValue<string>;
       serviceCidr: ProvisioningFieldValue<string>;
@@ -41,8 +47,8 @@ export interface ClusterWizardValues {
   };
 }
 
-export const CLUSTER_SSH_KEY_WIRE_PATH = 'ssh_public_key';
-export const CLUSTER_SSH_KEY_FORM_PATH = 'spec.sshPublicKey';
+export const CLUSTER_SSH_KEY_WIRE_PATH = 'ssh_key';
+export const CLUSTER_SSH_KEY_FORM_PATH = 'spec.sshKey';
 export const CLUSTER_PULL_SECRET_WIRE_PATH = 'pull_secret_secret.name';
 export const CLUSTER_PULL_SECRET_FORM_PATH = 'spec.pullSecretSecret';
 export const CLUSTER_VERSION_WIRE_PATH = 'version';
@@ -69,17 +75,18 @@ export const createEmptyNodeSetRow = (): ClusterNodeSetRow => ({
   rowId: createNodeSetRowId(),
   name: '',
   hostType: emptyResourceSelectValue(),
-  size: '',
+  size: undefined,
 });
 
 export const createEmptyClusterValues = (): ClusterWizardValues => ({
   catalogItemReference: { name: '', id: '' },
   metadata: { name: '', project: '' },
   spec: {
-    sshPublicKey: provisioningFieldValue(''),
+    sshKey: provisioningFieldValue(''),
     pullSecretSecret: provisioningFieldValue(''),
     versionName: provisioningFieldValue(''),
     nodeSetRows: provisioningFieldValue([createEmptyNodeSetRow()]),
+    addOnOperators: provisioningFieldValue([]),
     network: {
       podCidr: provisioningFieldValue(''),
       serviceCidr: provisioningFieldValue(''),
@@ -105,7 +112,10 @@ export const getInitialFormValues = (catalogItem?: ClusterCatalogItem): ClusterW
 
     spec: {
       ...values.spec,
-      sshPublicKey: getFieldFromCatalogItemPolicy(fields?.sshPublicKey, ''),
+      sshKey: (() => {
+        const field = getFieldFromCatalogItemPolicy<{ name: string }>(fields?.sshKey, { name: '' });
+        return provisioningFieldValue(field.value.name ?? '', field.locked);
+      })(),
       pullSecretSecret: (() => {
         const field = getFieldFromCatalogItemPolicy<{ name: string }>(fields?.pullSecretSecret, {
           name: '',
@@ -119,6 +129,20 @@ export const getInitialFormValues = (catalogItem?: ClusterCatalogItem): ClusterW
         return provisioningFieldValue(field.value.name ?? '', field.locked);
       })(),
       nodeSetRows: nodeSetRowsFromPolicy(fields?.nodeSets),
+      addOnOperators: (() => {
+        const field = getFieldFromCatalogItemPolicy<
+          { items: AddOnOperatorReference[] } | undefined
+        >(fields?.addOnOperators, undefined);
+        return provisioningFieldValue(
+          (field.value?.items ?? []).map(({ id, name, project, tenant }) => ({
+            id,
+            name,
+            project,
+            tenant,
+          })),
+          field.locked,
+        );
+      })(),
       network: {
         podCidr: getFieldFromCatalogItemPolicy(fields?.network?.podCidr, ''),
         serviceCidr: getFieldFromCatalogItemPolicy(fields?.network?.serviceCidr, ''),
@@ -145,8 +169,8 @@ const nodeSetRowsFromPolicy = (
   const rows = Object.entries(items ?? {}).map(([name, nodeSet]) => ({
     rowId: createNodeSetRowId(),
     name,
-    hostType: nodeSet.baremetalInstanceType ?? emptyResourceSelectValue(),
-    size: nodeSet.size ? String(nodeSet.size) : '',
+    hostType: nodeSet.worker.value?.instanceType ?? emptyResourceSelectValue(),
+    size: nodeSet.size,
   }));
 
   return provisioningFieldValue(

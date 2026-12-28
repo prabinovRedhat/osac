@@ -35,29 +35,38 @@ const PollWait = 200 * time.Millisecond
 // Fold reads a tenant's event topic and folds its events into history. It resumes from the
 // tenant's stored event offset and never creates topics.
 type Fold struct {
-	store     *database.Store
-	extractor *FactExtractor
-	consumer  sarama.Consumer
-	logger    logr.Logger
+	store       *database.Store
+	extractor   *FactExtractor
+	consumer    sarama.Consumer
+	logger      logr.Logger
+	eventPrefix string
 }
 
-// New creates a fold on an open sarama consumer.
-func New(store *database.Store, consumer sarama.Consumer, logger logr.Logger) (*Fold, error) {
+// New creates a fold on an open sarama consumer. eventPrefix is fulfillment's event-topic
+// prefix; empty uses the default.
+func New(store *database.Store, consumer sarama.Consumer, logger logr.Logger, eventPrefix string) (*Fold, error) {
 	extractor, err := NewFactExtractor()
 	if err != nil {
 		return nil, err
 	}
-	return &Fold{store: store, extractor: extractor, consumer: consumer, logger: logger}, nil
+	return &Fold{
+		store: store, extractor: extractor, consumer: consumer, logger: logger,
+		eventPrefix: topics.ResolvePrefix(eventPrefix),
+	}, nil
 }
+
+func (f *Fold) eventTopic(tenant string) string { return f.eventPrefix + tenant }
 
 // RunTenant folds the tenant's events until the context ends. Each transaction takes the
 // tenant's fold lock, writes the facts its events carry, and advances the event offset. Events
 // of types metering does not track only advance the offset.
 func (f *Fold) RunTenant(ctx context.Context, tenant string) error {
-	if err := f.store.EnsureProgress(ctx, tenant); err != nil {
+	topic := f.eventTopic(tenant)
+	// Record the topic before reading the offset. A prefix change clears the offset
+	// taken from the previous topic so this topic is read from the beginning.
+	if err := f.store.NoteEventTopic(ctx, tenant, topic, topics.EventTopic("", tenant)); err != nil {
 		return err
 	}
-	topic := topics.Events(tenant)
 
 	for {
 		if ctx.Err() != nil {
@@ -166,14 +175,21 @@ func (f *Fold) apply(ctx context.Context, tenant string, messages []*sarama.Cons
 	if err := database.TakeTenantLock(ctx, tx, database.LockFold, tenant); err != nil {
 		return err
 	}
-	// The billing id is a property of the tenant, read from the event envelope, so the
-	// running value is tracked once for the batch. A missing history row is not the same
-	// as an empty value: the first empty envelope still writes one row.
-	latestBillingID, hasBillingID, err := database.LatestFactValue(
-		ctx, tx, tenant, database.BillingResourceType, tenant, database.BillingField,
-	)
-	if err != nil {
-		return err
+	// The billing id and billing state are properties of the tenant, read from the event
+	// envelope, so their running values are tracked once for the batch, keyed by field. A
+	// missing history row is not the same as an empty value: the first empty envelope still
+	// writes one row.
+	latest := map[string]string{}
+	for _, field := range []string{database.BillingField, database.BillingStateField} {
+		value, ok, err := database.LatestFactValue(
+			ctx, tx, tenant, database.BillingResourceType, tenant, field,
+		)
+		if err != nil {
+			return err
+		}
+		if ok {
+			latest[field] = value
+		}
 	}
 	for _, message := range messages {
 		event := &privatev1.Event{}
@@ -185,12 +201,12 @@ func (f *Fold) apply(ctx context.Context, tenant string, messages []*sarama.Cons
 			}
 			continue
 		}
-		billing, billingChanged, billingErr := changedBillingFact(event, tenant, latestBillingID, hasBillingID)
-		if billingErr != nil {
-			// A billing change with no event time cannot be dated. Skip the record
+		tenantFacts, tenantErr := changedTenantFacts(event, tenant, latest)
+		if tenantErr != nil {
+			// A tenant change with no event time cannot be dated. Skip the record
 			// loudly, as the fold does for every other undatable event, instead of
 			// writing the resource facts and dropping the account.
-			if err := f.skipEvent(ctx, tx, tenant, metrics.SkipMissingEventTime, billingErr, message); err != nil {
+			if err := f.skipEvent(ctx, tx, tenant, metrics.SkipMissingEventTime, tenantErr, message); err != nil {
 				return err
 			}
 			continue
@@ -201,16 +217,16 @@ func (f *Fold) apply(ctx context.Context, tenant string, messages []*sarama.Cons
 			if !skip {
 				return err
 			}
-			// The envelope still records the tenant's billing id on a payload this
-			// tenant owns but cannot bill. A misrouted event belongs to another
+			// The envelope still records the tenant's billing id and state on a payload
+			// this tenant owns but cannot bill. A misrouted event belongs to another
 			// tenant: writing it here would attribute this tenant's later heartbeats
 			// to that account. A fatal extraction error returns above so this
 			// transaction rolls back instead of advancing past it.
-			if billingChanged && !errors.Is(err, ErrForeignTenant) {
-				if err := database.InsertFacts(ctx, tx, tenant, []database.Fact{billing}, message.Offset+1); err != nil {
+			if len(tenantFacts) > 0 && !errors.Is(err, ErrForeignTenant) {
+				if err := database.InsertFacts(ctx, tx, tenant, tenantFacts, message.Offset+1, f.eventTopic(tenant)); err != nil {
 					return err
 				}
-				latestBillingID, hasBillingID = billing.Value, true
+				rememberTenantFacts(latest, tenantFacts)
 			}
 			// Misrouted or undatable data: folding it would bill the wrong customer or
 			// the wrong minutes, so skip it loudly and keep the fold moving.
@@ -219,52 +235,88 @@ func (f *Fold) apply(ctx context.Context, tenant string, messages []*sarama.Cons
 			}
 			continue
 		}
-		if billingChanged {
-			facts = append(facts, billing)
-			latestBillingID, hasBillingID = billing.Value, true
-		}
+		facts = append(facts, tenantFacts...)
+		rememberTenantFacts(latest, tenantFacts)
 		if len(facts) == 0 {
-			if err := database.AdvanceEventOffset(ctx, tx, tenant, message.Offset+1); err != nil {
+			if err := database.AdvanceEventOffset(ctx, tx, tenant, message.Offset+1, f.eventTopic(tenant)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := database.InsertFacts(ctx, tx, tenant, facts, message.Offset+1); err != nil {
+		if err := database.InsertFacts(ctx, tx, tenant, facts, message.Offset+1, f.eventTopic(tenant)); err != nil {
 			return err
 		}
 	}
 	return tx.Commit(ctx)
 }
 
-// changedBillingFact reports the history fact to write when the envelope's billing id
-// differs from the latest stored value. The value is the envelope field, empty when
-// unset. A change that has no event timestamp returns an error: the fold skips that
-// record loudly. An empty id with no stored id is not a change.
-func changedBillingFact(
-	event *privatev1.Event, tenant, latest string, hasLatest bool,
+// changedTenantFacts reports the tenant facts to write for the envelope's billing id and
+// billing state, each when it differs from its latest stored value. A change that has no
+// event timestamp returns an error: the fold skips that record loudly.
+func changedTenantFacts(
+	event *privatev1.Event, tenant string, latest map[string]string,
+) ([]database.Fact, error) {
+	billing, billingChanged, billingErr := changedTenantFact(
+		event, tenant, database.BillingField, event.GetExternalBillingId(), latest,
+	)
+	state, stateChanged, stateErr := changedTenantFact(
+		event, tenant, database.BillingStateField, billingStateOf(event), latest,
+	)
+	var facts []database.Fact
+	if billingChanged {
+		facts = append(facts, billing)
+	}
+	if stateChanged {
+		facts = append(facts, state)
+	}
+	return facts, errors.Join(billingErr, stateErr)
+}
+
+// changedTenantFact reports the history fact to write when the envelope value differs from
+// the latest stored value of its field. The value is empty when unset. An empty value with no
+// stored value is not a change.
+func changedTenantFact(
+	event *privatev1.Event, tenant, field, value string, latest map[string]string,
 ) (database.Fact, bool, error) {
-	value := event.GetExternalBillingId()
-	if hasLatest && latest == value {
+	previous, hasLatest := latest[field]
+	if hasLatest && previous == value {
 		return database.Fact{}, false, nil
 	}
 	timestamp := event.GetTimestamp()
 	if timestamp == nil || !timestamp.IsValid() || timestamp.AsTime().IsZero() {
 		// The first empty envelope is recorded only when it has a time. An undated
-		// event that carries no id, and has no stored id, is not a billing change.
+		// event that carries no value, and has no stored value, is not a change.
 		if !hasLatest && value == "" {
 			return database.Fact{}, false, nil
 		}
 		return database.Fact{}, false, fmt.Errorf(
-			"event %s changes the billing id but has no timestamp", event.GetId(),
+			"event %s changes %s but has no timestamp", event.GetId(), field,
 		)
 	}
 	return database.Fact{
 		ResourceType: database.BillingResourceType,
 		ResourceID:   tenant,
-		Field:        database.BillingField,
+		Field:        field,
 		Since:        timestamp.AsTime().UTC().Truncate(time.Second),
 		Value:        value,
 	}, true, nil
+}
+
+// billingStateOf returns the envelope's billing state as history stores it: the enum name,
+// or empty when unspecified.
+func billingStateOf(event *privatev1.Event) string {
+	state := event.GetBillingState()
+	if state == privatev1.TenantBillingState_TENANT_BILLING_STATE_UNSPECIFIED {
+		return ""
+	}
+	return state.String()
+}
+
+// rememberTenantFacts makes the facts a batch wrote its latest values.
+func rememberTenantFacts(latest map[string]string, facts []database.Fact) {
+	for _, fact := range facts {
+		latest[fact.Field] = fact.Value
+	}
 }
 
 // skipReason maps an extraction error the fold must skip loudly, not fail on, to its metric
@@ -297,7 +349,7 @@ func (f *Fold) skipEvent(
 	f.logger.Error(err, "Skipping event",
 		"tenant", tenant, "topic", message.Topic, "offset", message.Offset, "reason", reason)
 	metrics.EventsSkipped(tenant, reason, 1)
-	return database.AdvanceEventOffset(ctx, tx, tenant, message.Offset+1)
+	return database.AdvanceEventOffset(ctx, tx, tenant, message.Offset+1, f.eventTopic(tenant))
 }
 
 // startOffset maps a stored next offset to the offset a partition consumer starts at. A tenant
@@ -319,7 +371,7 @@ func (f *Fold) logSkipped(tenant string, skippedFrom, oldest int64) {
 	f.logger.Error(nil,
 		"Kafka retention deleted events before the stored offset; they are gone from history "+
 			"and their usage cannot be billed",
-		"tenant", tenant, "topic", topics.Events(tenant),
+		"tenant", tenant, "topic", f.eventTopic(tenant),
 		"skippedFromOffset", skippedFrom, "oldestRetainedOffset", oldest,
 		"skippedEvents", oldest-skippedFrom,
 	)

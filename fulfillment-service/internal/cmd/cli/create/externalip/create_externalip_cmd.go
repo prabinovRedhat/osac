@@ -87,8 +87,8 @@ func (c *runnerContext) run(cmd *cobra.Command, args []string) error {
 	poolClient := publicv1.NewExternalIPPoolsClient(conn)
 	pool, err := lookup.Find(c.args.pool, "external IP pool", func(filter string, limit int32) ([]*publicv1.ExternalIPPool, error) {
 		resp, err := poolClient.List(ctx, publicv1.ExternalIPPoolsListRequest_builder{
-			Filter: proto.String(filter),
-			Limit:  proto.Int32(limit),
+			Filter: new(filter),
+			Limit:  new(limit),
 		}.Build())
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve external IP pool %q: %w", c.args.pool, err)
@@ -104,7 +104,9 @@ func (c *runnerContext) run(cmd *cobra.Command, args []string) error {
 	externalIP := publicv1.ExternalIP_builder{
 		Metadata: metautil.ForCreate(ctx, c.args.name).Build(),
 		Spec: publicv1.ExternalIPSpec_builder{
-			Pool: &publicv1.ExternalIPPoolReference{Id: pool.GetId()},
+			Pool: &publicv1.ExternalIPPoolReference{
+				Id: pool.GetId(), Tenant: pool.GetMetadata().GetTenant(),
+			},
 		}.Build(),
 	}.Build()
 

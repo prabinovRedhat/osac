@@ -94,13 +94,14 @@ class StorageMappingTests(unittest.TestCase):
                 "tenantReference": {"name": self.namespace, "namespace": self.namespace}
             },
         }
-        self.custom.create_namespaced_custom_object(
+        created_resource = self.custom.create_namespaced_custom_object(
             "osac.openshift.io",
             "v1alpha1",
             self.namespace,
             "computeinstances",
             self.resource,
         )
+        self.resource["metadata"]["uid"] = created_resource["metadata"]["uid"]
 
     def _cleanup(self) -> None:
         try:
@@ -306,12 +307,13 @@ class StorageMappingTests(unittest.TestCase):
         unwanted_fast_jit_class = f"osac-{self.namespace}-fast"
         self.owned_classes.extend([managed_class, unwanted_fast_jit_class])
         definitions = [
-            {"name": "fast", "provider": "lvms", "protocol": "block"},
-            {"name": "balanced", "provider": "lvms", "protocol": "block"},
+            {"name": "fast", "provider": "lvms", "protocol": "block", "backend_id": "lvms-backend-1"},
+            {"name": "balanced", "provider": "lvms", "protocol": "block", "backend_id": "lvms-backend-1"},
             {
                 "name": "not-requested",
                 "provider": "unused-provider",
                 "protocol": "block",
+                "backend_id": "unused-backend-1",
             },
         ]
         result = self._run_playbook(
